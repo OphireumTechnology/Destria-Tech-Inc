@@ -383,8 +383,8 @@ export class SupabaseDatabaseRepository implements DatabaseRepository {
         rpcError.code === '42883' ||
         /function.*register_solution_request_with_outbox/i.test(rpcError.message || ''));
 
-    if (rpcError && !isMissingRpc) {
-      throw new DatabaseUnavailableError(`Transactional solution request persistence failed: ${rpcError.message}`);
+    if (!isMissingRpc || process.env.NODE_ENV === 'production') {
+      throw new DatabaseUnavailableError(`Transactional solution request persistence failed: ${rpcError?.message || 'Invalid transactional RPC response'}`);
     }
 
     const { record, created } = await this.createSolutionRequest(input);
@@ -544,8 +544,8 @@ export class SupabaseDatabaseRepository implements DatabaseRepository {
         rpcError.code === '42883' ||
         /function.*register_appointment_with_outbox/i.test(rpcError.message || ''));
 
-    if (rpcError && !isMissingRpc) {
-      throw new DatabaseUnavailableError(`Transactional appointment persistence failed: ${rpcError.message}`);
+    if (!isMissingRpc || process.env.NODE_ENV === 'production') {
+      throw new DatabaseUnavailableError(`Transactional appointment persistence failed: ${rpcError?.message || 'Invalid transactional RPC response'}`);
     }
 
     const { record, created } = await this.createAppointment(input);

@@ -531,7 +531,7 @@ export const AIConsultantWidget: React.FC<AIConsultantWidgetProps> = ({ external
 
       setIsTyping(false);
       if (sessionId) {
-        aiVoiceService.setSessionIdentity(sessionId);
+        aiVoiceService.setSessionIdentity(sessionId, aiConsultantService.getSessionToken());
       }
       setMessages((prev) => [...prev, aiMessage]);
       setState(updatedState);

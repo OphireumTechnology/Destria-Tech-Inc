@@ -6,6 +6,7 @@ import {
   ApprovedProposalRecord,
   ClientActivityLogRecord,
   ClientAddressRecord,
+  CreditWalletRecord,
   CustomPackageInquiryRecord,
   FileScanStatus,
   NotificationRecord,
@@ -229,7 +230,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
     const { data, error } = await this.client
       .from('portal_auth_users')
       .select('*')
-      .ilike('email', email.trim().toLowerCase())
+      .eq('email', email.trim().toLowerCase())
       .maybeSingle();
     this.assertDbOk(error, 'findUserByEmail');
     return data ? mapAuthUserRow(data) : null;
@@ -245,6 +246,26 @@ export class SupabasePortalRepository extends LocalPortalRepository {
     return data ? mapAuthUserRow(data) : null;
   }
 
+  public async consumeRateLimit(key: string, windowSeconds: number, maxHits: number): Promise<boolean> {
+    const { data, error } = await this.client.rpc('dti_portal_rate_limit', {
+      p_key_hash: crypto.createHash('sha256').update(key).digest('hex'),
+      p_window_seconds: windowSeconds, p_max_hits: maxHits,
+    });
+    this.assertDbOk(error, 'consumeRateLimit');
+    return data === true;
+  }
+
+  public async issueRegistrationInvitation(email: string, issuedBy: string) {
+    const token = crypto.randomBytes(32).toString('hex');
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const { error } = await this.client.from('portal_registration_invitations').insert({
+      token_hash: crypto.createHash('sha256').update(token).digest('hex'),
+      email: email.trim().toLowerCase(), expires_at: expiresAt, issued_by: issuedBy,
+    });
+    this.assertDbOk(error, 'issueRegistrationInvitation');
+    return { token, expiresAt };
+  }
+
   public override async createUser(input: {
     email: string;
     passwordHash: string;
@@ -254,64 +275,30 @@ export class SupabasePortalRepository extends LocalPortalRepository {
     phone?: string;
     verificationTokenHash: string;
     verificationTokenExpiresAt?: string;
+    invitationTokenHash?: string;
   }): Promise<{ user: PortalUserRecord; profile: PortalProfileRecord }> {
-    const now = new Date().toISOString();
-    const { data: userRow, error: userErr } = await this.client
-      .from('portal_auth_users')
-      .insert({
-        email: input.email.trim().toLowerCase(),
-        password_hash: input.passwordHash,
-        role: 'client',
-        email_verified: false,
-        email_verification_token_hash: input.verificationTokenHash,
-        email_verification_expires_at: input.verificationTokenExpiresAt,
-        account_status: 'active',
-        created_at: now,
-        updated_at: now,
-      })
-      .select('*')
-      .single();
-    this.assertDbOk(userErr, 'createUser');
+    const { data, error } = await this.client.rpc('dti_register_portal_client', {
+      p_email: input.email.trim().toLowerCase(), p_password_hash: input.passwordHash,
+      p_first_name: input.firstName, p_last_name: input.lastName,
+      p_company: input.companyName || '', p_phone: input.phone || '',
+      p_verification_hash: input.verificationTokenHash,
+      p_verification_expires: input.verificationTokenExpiresAt || new Date(Date.now() + 86400000).toISOString(),
+      p_invitation_hash: input.invitationTokenHash || '',
+    });
+    if (error?.code === 'P0001' || error?.code === '23505') {
+      throw Object.assign(new Error('Registration not available'), { code: 'PORTAL_REGISTRATION_UNAVAILABLE' });
+    }
+    this.assertDbOk(error, 'createUser.atomic');
+    if (!data?.user || !data?.profile) throw new DatabaseUnavailableError('Atomic registration returned no account.');
+    return { user: mapAuthUserRow(data.user), profile: mapProfileRow(data.profile) };
+  }
 
-    const user = mapAuthUserRow(userRow);
-    const fullName = `${input.firstName} ${input.lastName}`.trim() || input.firstName;
-    const { data: profileRow, error: profileErr } = await this.client
-      .from('client_profiles')
-      .upsert(
-        {
-          user_id: user.id,
-          first_name: input.firstName,
-          last_name: input.lastName,
-          full_name: fullName,
-          company_name: input.companyName || '',
-          phone: input.phone || '',
-          country: 'United States',
-          timezone: 'America/Denver',
-          preferred_currency: 'USD',
-          preferred_language: 'en-US',
-          updated_at: now,
-        },
-        { onConflict: 'user_id' }
-      )
-      .select('*')
-      .single();
-    this.assertDbOk(profileErr, 'createUser.profile');
-
-    await this.client
-      .from('credit_wallets')
-      .upsert(
-        {
-          user_id: user.id,
-          available_credits: 0,
-          used_credits: 0,
-          pending_credits: 0,
-          expiring_credits: 0,
-          updated_at: now,
-        },
-        { onConflict: 'user_id' }
-      );
-
-    return { user, profile: mapProfileRow(profileRow, user.email) };
+  public override async getWallet(userId: string): Promise<CreditWalletRecord> {
+    const { data, error } = await this.client.from('credit_wallets').select('*').eq('user_id', userId).single();
+    this.assertDbOk(error, 'getWallet');
+    if (!data) throw new DatabaseUnavailableError('Portal wallet missing');
+    return { userId, availableCredits: Number(data.available_credits), usedCredits: Number(data.used_credits),
+      pendingCredits: Number(data.pending_credits), expiringCredits: Number(data.expiring_credits), updatedAt: String(data.updated_at) };
   }
 
   public override async verifyEmailByTokenHash(tokenHash: string): Promise<PortalUserRecord | null> {
@@ -596,7 +583,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
   // -------------------------------------------------------------------------
   public override async getProfile(userId: string): Promise<PortalProfileRecord | null> {
     const { data, error } = await this.client
-      .from('client_profiles')
+      .from('profiles')
       .select('*')
       .eq('user_id', userId)
       .maybeSingle();
@@ -614,7 +601,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
     const fullName = patch.fullName ?? (`${firstName} ${lastName}`.trim() || existing?.fullName || '');
 
     const { data, error } = await this.client
-      .from('client_profiles')
+      .from('profiles')
       .upsert(
         {
           user_id: userId,
@@ -642,7 +629,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
 
   public override async listAddresses(userId: string): Promise<ClientAddressRecord[]> {
     const { data, error } = await this.client
-      .from('billing_addresses')
+      .from('client_addresses')
       .select('*')
       .eq('user_id', userId)
       .order('is_default', { ascending: false });
@@ -669,7 +656,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
   ): Promise<ClientAddressRecord> {
     if (address.isDefault) {
       await this.client
-        .from('billing_addresses')
+        .from('client_addresses')
         .update({ is_default: false })
         .eq('user_id', userId);
     }
@@ -690,7 +677,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
     };
 
     const { data, error } = await this.client
-      .from('billing_addresses')
+      .from('client_addresses')
       .upsert(payload)
       .select('*')
       .single();
@@ -714,7 +701,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
 
   public override async deleteAddress(userId: string, addressId: string): Promise<boolean> {
     const { data, error } = await this.client
-      .from('billing_addresses')
+      .from('client_addresses')
       .delete()
       .eq('id', addressId)
       .eq('user_id', userId)
@@ -1180,6 +1167,10 @@ export class SupabasePortalRepository extends LocalPortalRepository {
     if (!blob) return null;
 
     const buffer = Buffer.from(await blob.arrayBuffer());
+    if (data.scan_status === 'clean' && (!data.content_sha256 ||
+      crypto.createHash('sha256').update(buffer).digest('hex') !== data.content_sha256)) {
+      throw new DatabaseUnavailableError('Attachment integrity verification failed; retrieval blocked.');
+    }
     return {
       record: {
         id: String(data.id),

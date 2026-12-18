@@ -1,3 +1,4 @@
+import { protectAsyncRoutes } from './utils/asyncRoutes';
 import crypto from 'crypto';
 import express, { Request, Response, NextFunction, Express } from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
@@ -54,7 +55,7 @@ import {
   validateAppointmentPayload,
   validateInquiryPayload,
 } from './validation';
-import { isValidIanaTimezone } from './utils/timezoneUtc';
+import { computeEquivalentUtcSlot, isValidIanaTimezone } from './utils/timezoneUtc';
 import { API_COMPATIBILITY_VERSION } from '../lib/apiClient';
 
 import path from 'path';
@@ -234,7 +235,7 @@ export function createApp(deps: AppDependencies = {}): {
   frontDeskUnifiedGateway: FrontDeskUnifiedGateway;
   allowedOrigins: string[];
 } {
-  const app = express();
+  const app = protectAsyncRoutes(express());
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
@@ -1206,6 +1207,23 @@ export function createApp(deps: AppDependencies = {}): {
     }
   );
 
+  // Explicit admin-issued invitation; raw token is returned once and never logged.
+  app.post('/api/admin/portal/invitations', authService.requireAdmin,
+    async (req: AuthenticatedAdminRequest, res: Response, next: NextFunction) => {
+      try {
+        const email = sanitizePlainText(req.body?.email, 254).toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          res.status(400).json({ success: false, error: 'Valid email required.' }); return;
+        }
+        if (!portalRepo.issueRegistrationInvitation) {
+          res.status(503).json({ success: false, error: 'Durable invitation storage unavailable.' }); return;
+        }
+        const invitation = await portalRepo.issueRegistrationInvitation(email, req.adminUser?.email || 'admin');
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(201).json({ success: true, ...invitation });
+      } catch (error) { next(error); }
+    });
+
   // Admin Server-to-Server Payment Status Verification (ERR-008)
   app.post(
     '/api/admin/portal/payments/:paymentId/verify',
@@ -1394,7 +1412,11 @@ export function createApp(deps: AppDependencies = {}): {
           },
         });
 
-        if (!gatewayRefund.refunded) {
+        if (mappedStatus === 'pending') {
+          res.status(202).json({ success: true, pending: true, refund: recorded?.refund, gatewayStatus: 'pending' });
+          return;
+        }
+        if (!gatewayRefund.refunded || mappedStatus !== 'succeeded') {
           res.status(502).json({
             success: false,
             error: gatewayRefund.message,
@@ -1433,6 +1455,10 @@ export function createApp(deps: AppDependencies = {}): {
             error: 'scanStatus must be one of clean, flagged, or quarantined_unscanned.',
           });
           return;
+        }
+
+        if (scanStatus === 'clean' && (productionStrictMode || portalRepo.mode === 'supabase')) {
+          res.status(403).json({ success: false, error: 'Only a verified automated malware scan can release a file.' }); return;
         }
 
         const updated = await portalRepo.updateAttachmentScanStatus?.(
@@ -1907,23 +1933,6 @@ export function createApp(deps: AppDependencies = {}): {
           }
         }
 
-        const calResult = await calendarService.createConsultationEvent({
-          referenceCode,
-          fullName: data.fullName,
-          email: data.email,
-          companyName: data.companyName,
-          consultationType: data.consultationType,
-          scheduledDate: data.scheduledDate,
-          scheduledTimeSlot: data.scheduledTimeSlot,
-          clientTimezone: data.clientTimezone,
-          location: officeLocation,
-          correlationId: req.correlationId,
-        });
-
-        // Strictly reflect real integration status: never confirm calendar or fabricate Meet links when unconfigured!
-        const status: 'confirmed' | 'pending_review' =
-          calResult.synced && data.availabilityVerified ? 'confirmed' : 'pending_review';
-
         // Distinct Executive Consultation Routing (CEO vs. CTO vs. Solutions Architecture Team)
         const assignedConsultant =
           data.executivePathway === 'ceo'
@@ -1949,12 +1958,12 @@ export function createApp(deps: AppDependencies = {}): {
           utcScheduledAt: data.utcScheduledAt,
           durationMinutes: 30,
           clientTimezone: data.clientTimezone,
-          meetingLink: calResult.synced ? calResult.meetingLink : undefined,
+          meetingLink: undefined,
           meetingLocation: officeLocation,
           assignedConsultant,
-          status,
-          calendarSyncStatus: calResult.calendarSyncStatus,
-          calendarEventId: calResult.eventId,
+          status: 'pending_review' as const,
+          calendarSyncStatus: calendarService.isConfigured() ? 'pending' as const : 'unconfigured' as const,
+          calendarEventId: undefined,
           managementTokenHash,
           sourceChannel: data.sourceChannel,
           availabilityVerified: data.availabilityVerified,
@@ -1991,6 +2000,28 @@ export function createApp(deps: AppDependencies = {}): {
           const legacyResult = await db.createAppointment(appointmentInput);
           record = legacyResult.record;
           created = legacyResult.created;
+        }
+
+        // Reserve durably before any external calendar mutation; a replay never creates another event.
+        if (created && calendarService.isConfigured()) {
+          const calResult = await calendarService.createConsultationEvent({
+          referenceCode,
+          fullName: data.fullName,
+          email: data.email,
+          companyName: data.companyName,
+          consultationType: data.consultationType,
+          scheduledDate: data.scheduledDate,
+          scheduledTimeSlot: data.scheduledTimeSlot,
+          clientTimezone: data.clientTimezone,
+          location: officeLocation,
+          correlationId: req.correlationId,
+        });
+          record = await db.updateAppointment(record.referenceCode, {
+            status: calResult.synced && data.availabilityVerified ? 'confirmed' : 'pending_review',
+            calendarSyncStatus: calResult.calendarSyncStatus,
+            calendarEventId: calResult.eventId,
+            meetingLink: calResult.synced ? calResult.meetingLink : undefined,
+          });
         }
 
         let emailOutcome: DualRecipientDeliveryOutcome;
@@ -2069,7 +2100,7 @@ export function createApp(deps: AppDependencies = {}): {
               : 'Your consultation request has been successfully registered. The requested schedule remains subject to availability and formal confirmation by our authorized team.',
           appointment: safeAppointment,
           managementToken: created ? managementToken : undefined,
-          calendarSynced: calResult.synced,
+          calendarSynced: record.calendarSyncStatus === 'synced',
           emailDelivery: {
             customerStatus: emailOutcome.customerStatus,
             adminStatus: emailOutcome.adminStatus,
@@ -2305,7 +2336,12 @@ export function createApp(deps: AppDependencies = {}): {
 
     const chatStartedAt = Date.now();
     const { userMessage, language, stateContext, sessionId: incomingChatSessionId } = sanitized;
-    const chatSessionId = incomingChatSessionId || `dti-chat-${crypto.randomUUID().slice(0, 12)}`;
+    const chatToken = req.headers['x-frontdesk-session-token'];
+    if (productionStrictMode && incomingChatSessionId && !frontDeskTokenSigner.verify(incomingChatSessionId,
+      typeof chatToken === 'string' ? chatToken : undefined)) {
+      res.status(403).json({ error: 'Valid session ownership proof required.' }); return;
+    }
+    const chatSessionId = incomingChatSessionId || `dti-chat-${crypto.randomUUID()}`;
     const history = sanitizeConversationHistory(sanitized.history);
     const isFilipino = language === 'fil-PH' || /filipino|tagalog|po\b|opo\b|magkano|gusto/i.test(userMessage);
 
@@ -2846,7 +2882,9 @@ SECURITY BOUNDARIES:
       businessProblem: sanitizePlainText(rawContext.businessProblem, 500) || undefined,
       currentStage: sanitizePlainText(rawContext.currentStage, 60) || 'welcome',
     });
-    const canonicalSessionId = requestedSessionId || session.sessionId;
+    const suppliedToken = req.headers['x-frontdesk-session-token'];
+    const canonicalSessionId = requestedSessionId && frontDeskTokenSigner.verify(requestedSessionId,
+      typeof suppliedToken === 'string' ? suppliedToken : undefined) ? requestedSessionId : session.sessionId;
     frontDeskOperationsStore.getOrCreateSessionMeta(canonicalSessionId, 'ai_frontdesk_voice', language);
     const sessionToken = frontDeskTokenSigner.issue(canonicalSessionId);
 
@@ -2933,6 +2971,11 @@ SECURITY BOUNDARIES:
       return;
     }
 
+    const voiceToken = req.headers['x-frontdesk-session-token'];
+    if (productionStrictMode && sanitized.sessionId && !frontDeskTokenSigner.verify(sanitized.sessionId,
+      typeof voiceToken === 'string' ? voiceToken : undefined)) {
+      res.status(403).json({ error: 'Valid session ownership proof required.' }); return;
+    }
     const turnResult = await processVoiceConversationTurn({
       ai,
       sessionStore: voiceSessionStore,
@@ -3205,6 +3248,19 @@ SECURITY BOUNDARIES:
     }
   });
 
+  app.use('/api/frontdesk/session/:sessionId', (req: Request, res: Response, next: NextFunction) => {
+    if (productionStrictMode && !frontDeskStore.getPersistenceStatus().durable) {
+      res.status(503).json({ success: false, code: 'DATABASE_UNAVAILABLE', error: 'Durable Front Desk persistence unavailable.' }); return;
+    }
+    const token = req.headers['x-frontdesk-session-token'];
+    if (productionStrictMode && !frontDeskTokenSigner.verify(req.params.sessionId,
+      typeof token === 'string' ? token : undefined)) {
+      res.status(403).json({ success: false, error: 'Valid session ownership proof required.' });
+      return;
+    }
+    next();
+  });
+
   app.get('/api/frontdesk/session/:sessionId', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const sessionId = sanitizePlainText(req.params.sessionId, 100);
@@ -3339,10 +3395,19 @@ SECURITY BOUNDARIES:
         const sessionId = sanitizePlainText(req.params.sessionId, 100);
         const confirmationToken = sanitizePlainText(req.body?.confirmationToken, 120);
         const clientConfirmed = req.body?.clientConfirmed === true;
-        const idempotencyKey =
+        const suppliedIdempotencyKey =
           sanitizePlainText(req.headers['idempotency-key'], 120) ||
           sanitizePlainText(req.body?.idempotencyKey, 120) ||
           undefined;
+        const idempotencyKey = suppliedIdempotencyKey
+          ? 'fd-v2-' + crypto.createHash('sha256').update(JSON.stringify([
+              sessionId, confirmationToken, suppliedIdempotencyKey,
+              req.body?.scheduleConsultation === true,
+              req.body?.scheduledDate ?? null, req.body?.scheduledTimeSlot ?? null,
+              req.body?.clientTimezone ?? null, req.body?.consultationType ?? null,
+              req.body?.executivePathway ?? null,
+            ])).digest('hex')
+          : undefined;
 
         if (!sessionId || !confirmationToken || !clientConfirmed) {
           res.status(400).json({
@@ -3357,7 +3422,7 @@ SECURITY BOUNDARIES:
         // Check idempotent replay BEFORE failing on already-consumed confirmation token
         if (idempotencyKey) {
           const existingInquiry = await frontDeskStore.findInquiryByIdempotencyKeyDurable(idempotencyKey);
-          if (existingInquiry) {
+          if (existingInquiry && existingInquiry.sessionId === sessionId) {
             res.status(200).json({
               success: true,
               deduplicated: true,
@@ -3423,10 +3488,11 @@ SECURITY BOUNDARIES:
           | undefined;
 
         if (scheduleConsultation) {
-          if (
-            !/^\d{4}-\d{2}-\d{2}$/.test(scheduledDate) ||
-            !(ALLOWED_APPOINTMENT_SLOTS as readonly string[]).includes(scheduledTimeSlot)
-          ) {
+          const bookingDate = new Date(`${scheduledDate}T00:00:00Z`);
+          const bookingUtc = computeEquivalentUtcSlot(scheduledDate, scheduledTimeSlot, rawTimezone);
+          if (!bookingUtc || Date.parse(bookingUtc.startUtcIso) <= Date.now() ||
+              bookingDate.getUTCDay() === 0 || bookingDate.getUTCDay() === 6 ||
+              !(ALLOWED_APPOINTMENT_SLOTS as readonly string[]).includes(scheduledTimeSlot)) {
             res.status(400).json({
               success: false,
               error: 'Valid scheduledDate (YYYY-MM-DD) and allowed scheduledTimeSlot are required when booking a consultation.',

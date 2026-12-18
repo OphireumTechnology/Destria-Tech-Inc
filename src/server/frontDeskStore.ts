@@ -480,7 +480,9 @@ export class FrontDeskStore {
     if (input.idempotencyKey) {
       const existingRef = this.idempotencyIndex.get(input.idempotencyKey);
       if (existingRef && this.inquiries.has(existingRef)) {
-        return this.inquiries.get(existingRef)!;
+        const existing = this.inquiries.get(existingRef)!;
+        if (existing.sessionId !== input.dossier.sessionId) throw new Error('Submission idempotency conflict.');
+        return existing;
       }
     }
 
@@ -551,7 +553,10 @@ export class FrontDeskStore {
     this.assertDurablePersistenceAvailable('inquiry submission');
     if (input.idempotencyKey) {
       const existing = await this.findInquiryByIdempotencyKeyDurable(input.idempotencyKey);
-      if (existing) return existing;
+      if (existing) {
+        if (existing.sessionId !== input.dossier.sessionId) throw new Error('Submission idempotency conflict.');
+        return existing;
+      }
     }
     const record = this.saveSubmittedInquiry(input);
     if (this.persistence?.isDurable) {

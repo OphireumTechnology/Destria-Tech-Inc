@@ -527,9 +527,6 @@ CORPORATE AI FRONT DESK RECEPTIONIST RULES (DESTRIA TECH INC):
 function getSessionTokenFromReq(req: Request): string | undefined {
   const headerToken = req.headers['x-frontdesk-session-token'];
   if (typeof headerToken === 'string' && headerToken.trim()) return headerToken.trim();
-  if (typeof req.query.sessionToken === 'string' && req.query.sessionToken.trim()) {
-    return req.query.sessionToken.trim();
-  }
   return undefined;
 }
 
@@ -583,10 +580,9 @@ export function mountFrontDeskUnifiedGateway(
         : 'ai_frontdesk_chat';
     const language = sanitizePlainText(req.body?.language, 16) || 'en-US';
     const requestedSessionId = sanitizePlainText(req.body?.sessionId, 80);
-    const sessionId =
-      requestedSessionId && /^dti-[a-zA-Z0-9_-]{6,64}$/.test(requestedSessionId)
-        ? requestedSessionId
-        : `dti-fd-${crypto.randomUUID().slice(0, 12)}`;
+    // A caller-supplied identifier is a resume request only with proof of ownership.
+    const sessionId = requestedSessionId && deps.tokenSigner.verify(requestedSessionId, getSessionTokenFromReq(req))
+      ? requestedSessionId : `dti-fd-${crypto.randomUUID()}`;
 
     const consentGranted = Boolean(req.body?.consentAccepted);
     const meta = deps.operationsStore.getOrCreateSessionMeta(sessionId, channel, language);

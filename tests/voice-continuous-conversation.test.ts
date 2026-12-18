@@ -1,3 +1,4 @@
+import { futureWeekday } from './helpers/futureWeekday';
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -909,7 +910,7 @@ describe('DESTRIA AI Voice Continuous Conversation Regression Suite (25 Scenario
         phone: '+1 (307) 555-0192',
         executivePathway: 'cto',
         consultationType: 'video',
-        scheduledDate: '2026-12-15',
+        scheduledDate: futureWeekday(),
         scheduledTimeSlot: '10:00 AM - 10:30 AM',
         clientTimezone: 'America/Denver',
         notes: 'Enterprise web portal and AI workflow integration.',

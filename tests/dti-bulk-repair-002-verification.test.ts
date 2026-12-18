@@ -1,3 +1,4 @@
+import { futureWeekday } from './helpers/futureWeekday';
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -646,17 +647,19 @@ describe('DTI-BULK-REPAIR-002 Verification Suite (Schema 007+008, DR Restore, Lo
       const submittedRefs: string[] = [];
 
       for (const j of journeys) {
-        const sessionId = `journey-${j.slug}`;
+        const init = await fetch(`${baseUrl}/api/frontdesk/sessions`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+        assert.equal(init.status, 201);
+        const { sessionId, sessionToken } = await init.json();
         const chatRes = await fetch(`${baseUrl}/api/consultant/chat`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-FrontDesk-Session-Token': sessionToken },
           body: JSON.stringify({ sessionId, userMessage: j.prompt }),
         });
         assert.equal(chatRes.status, 200, `Chat failed for ${j.slug}`);
 
         const patchRes = await fetch(`${baseUrl}/api/frontdesk/session/${sessionId}`, {
           method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-FrontDesk-Session-Token': sessionToken },
           body: JSON.stringify({
             clientProfile: {
               fullName: `${j.company} Executive`,
@@ -676,7 +679,7 @@ describe('DTI-BULK-REPAIR-002 Verification Suite (Schema 007+008, DR Restore, Lo
 
         const mpRes = await fetch(`${baseUrl}/api/frontdesk/session/${sessionId}/masterplan`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-FrontDesk-Session-Token': sessionToken },
           body: JSON.stringify({}),
         });
         assert.equal(mpRes.status, 200, `Masterplan generation failed for ${j.slug}`);
@@ -689,7 +692,7 @@ describe('DTI-BULK-REPAIR-002 Verification Suite (Schema 007+008, DR Restore, Lo
 
         const prepRes = await fetch(`${baseUrl}/api/frontdesk/session/${sessionId}/prepare-submission`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-FrontDesk-Session-Token': sessionToken },
           body: JSON.stringify({}),
         });
         assert.equal(prepRes.status, 200, `Prepare submission failed for ${j.slug}`);
@@ -698,7 +701,7 @@ describe('DTI-BULK-REPAIR-002 Verification Suite (Schema 007+008, DR Restore, Lo
 
         const subRes = await fetch(`${baseUrl}/api/frontdesk/session/${sessionId}/authorize-submission`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-FrontDesk-Session-Token': sessionToken },
           body: JSON.stringify({
             clientConfirmed: true,
             confirmationToken: prepData.confirmationToken,
@@ -779,7 +782,7 @@ describe('DTI-BULK-REPAIR-002 Verification Suite (Schema 007+008, DR Restore, Lo
         phone: '+1 307 555 0199',
         companyName: 'Helios Global',
         consultationType: 'video',
-        scheduledDate: '2026-12-18',
+        scheduledDate: futureWeekday(),
         scheduledTimeSlot: '10:00 AM - 10:30 AM',
         clientTimezone: 'America/Denver',
         privacyConsent: true,

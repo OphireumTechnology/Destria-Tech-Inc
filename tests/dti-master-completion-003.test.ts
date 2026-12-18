@@ -461,10 +461,14 @@ describe('DTI-MASTER-COMPLETION-003 Verification & Failure-Injection Suite', () 
         assert.equal(badJsonText.includes('at '), false);
 
         // 3. Privacy & Retention Control: create draft session -> prepare confirmation token -> DELETE session -> token invalidated
-        const sessId = 'privacy-delete-sess-003';
+        const init = await fetch(`${baseUrl}/api/frontdesk/sessions`, { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' });
+        assert.equal(init.status, 201);
+        const { sessionId: sessId, sessionToken } = await init.json();
+        const noProof = await fetch(`${baseUrl}/api/frontdesk/session/${sessId}`);
+        assert.equal(noProof.status, 403);
         const patchRes = await fetch(`${baseUrl}/api/frontdesk/session/${sessId}`, {
           method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-FrontDesk-Session-Token': sessionToken },
           body: JSON.stringify({
             clientProfile: {
               fullName: 'Marco Santos',
@@ -487,14 +491,14 @@ describe('DTI-MASTER-COMPLETION-003 Verification & Failure-Injection Suite', () 
 
         const mpRes = await fetch(`${baseUrl}/api/frontdesk/session/${sessId}/masterplan`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-FrontDesk-Session-Token': sessionToken },
           body: JSON.stringify({}),
         });
         assert.equal(mpRes.status, 200);
 
         const prepRes = await fetch(`${baseUrl}/api/frontdesk/session/${sessId}/prepare-submission`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-FrontDesk-Session-Token': sessionToken },
           body: JSON.stringify({}),
         });
         assert.equal(prepRes.status, 200);
@@ -503,7 +507,7 @@ describe('DTI-MASTER-COMPLETION-003 Verification & Failure-Injection Suite', () 
         assert.equal(sharedBacking.sessions.has(sessId), true);
 
         const deleteRes = await fetch(`${baseUrl}/api/frontdesk/session/${sessId}`, {
-          method: 'DELETE',
+          method: 'DELETE', headers: { 'X-FrontDesk-Session-Token': sessionToken },
         });
         assert.equal(deleteRes.status, 200);
         const deleteBody = await deleteRes.json();
@@ -514,7 +518,7 @@ describe('DTI-MASTER-COMPLETION-003 Verification & Failure-Injection Suite', () 
         // Replaying invalidated confirmation token after deletion MUST fail with 400
         const replayAfterDelete = await fetch(`${baseUrl}/api/frontdesk/session/${sessId}/authorize-submission`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-FrontDesk-Session-Token': sessionToken },
           body: JSON.stringify({
             confirmationToken: prepBody.confirmationToken,
             clientConfirmed: true,

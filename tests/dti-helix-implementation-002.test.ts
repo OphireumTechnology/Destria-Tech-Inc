@@ -454,7 +454,7 @@ describe('DTI-HELIX-IMPLEMENTATION-002 — Full Front Desk Verification Suite', 
       // E. POST /api/voice/session preserves existing Front Desk sessionId!
       const voiceInitRes = await fetch(`${baseUrl}/api/voice/session`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-FrontDesk-Session-Token': sA.sessionToken },
         body: JSON.stringify({ sessionId: sA.sessionId, language: 'en-US' }),
       });
       assert.equal(voiceInitRes.status, 200);
