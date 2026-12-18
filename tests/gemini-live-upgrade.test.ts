@@ -1,3 +1,4 @@
+import { futureWeekday } from './helpers/futureWeekday';
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -531,7 +532,7 @@ describe('DESTRIA Enterprise Gemini Live AI Voice & Chat Upgrade Suite', () => {
 
     // Tool 7: check_appointment_availability (real DB check)
     const t7 = await aiToolsExecutor.executeTool(sessionId, 'check_appointment_availability', {
-      date: '2026-12-22',
+      date: futureWeekday(),
       timezone: 'America/Denver',
     });
     assert.equal(t7.ok, true);
@@ -544,7 +545,7 @@ describe('DESTRIA Enterprise Gemini Live AI Voice & Chat Upgrade Suite', () => {
       companyName: 'Meridian Logistics Holdings',
       email: 'maria.santos@meridian-enterprise.example',
       phone: '+1 (307) 555-0144',
-      scheduledDate: '2026-12-22',
+      scheduledDate: futureWeekday(),
       scheduledTimeSlot: chosenSlot,
       clientTimezone: 'America/Denver',
       consultationType: 'video',
@@ -582,12 +583,12 @@ describe('DESTRIA Enterprise Gemini Live AI Voice & Chat Upgrade Suite', () => {
     );
     assert.equal(t9Confirmed.ok, true);
     assert.equal(appointments.length, 1);
-    assert.equal(appointments[0].scheduledDate, '2026-12-22');
+    assert.equal(appointments[0].scheduledDate, futureWeekday());
     assert.equal(appointments[0].scheduledTimeSlot, chosenSlot);
 
     // Verify Tool 7 now reflects the newly booked slot as unavailable!
     const t7After = await aiToolsExecutor.executeTool(sessionId, 'check_appointment_availability', {
-      date: '2026-12-22',
+      date: futureWeekday(),
       timezone: 'America/Denver',
     });
     assert.ok(

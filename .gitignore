@@ -8,3 +8,6 @@ coverage/
 .env*
 !.env.example
 .portal-data/
+
+__pycache__/
+*.py[cod]

@@ -488,13 +488,13 @@ function createXenditAdapter(fetchImpl: FetchLike): PaymentProviderAdapter {
           message: res.rawError || res.body.message || `Xendit refund failed (HTTP ${res.status}).`,
         };
       }
-      const rawStatus = String(res.body.status || 'SUCCEEDED').toLowerCase();
+      const rawStatus = String(res.body.status || '').toLowerCase();
       return {
         supported: true,
-        refunded: rawStatus === 'succeeded' || rawStatus === 'pending',
+        refunded: rawStatus === 'succeeded',
         provider: 'xendit',
         providerRefundId: refundId,
-        status: rawStatus === 'pending' ? 'pending' : 'succeeded',
+        status: rawStatus === 'pending' ? 'pending' : rawStatus === 'succeeded' ? 'succeeded' : 'failed',
         httpStatus: res.status,
         message: `Xendit refund ${refundId} accepted (${res.body.status || 'SUCCEEDED'}).`,
       };
@@ -759,10 +759,10 @@ function createPayPalAdapter(fetchImpl: FetchLike): PaymentProviderAdapter {
       const rawStatus = String(res.body.status || 'COMPLETED').toLowerCase();
       return {
         supported: true,
-        refunded: rawStatus === 'completed' || rawStatus === 'pending',
+        refunded: rawStatus === 'completed',
         provider: 'paypal',
         providerRefundId: refundId,
-        status: rawStatus === 'pending' ? 'pending' : 'succeeded',
+        status: rawStatus === 'pending' ? 'pending' : rawStatus === 'completed' ? 'succeeded' : 'failed',
         httpStatus: res.status,
         message: `PayPal refund ${refundId} processed (${res.body.status || 'COMPLETED'}).`,
       };

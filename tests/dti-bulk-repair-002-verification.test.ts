@@ -1,3 +1,4 @@
+import { futureWeekday } from './helpers/futureWeekday';
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -779,7 +780,7 @@ describe('DTI-BULK-REPAIR-002 Verification Suite (Schema 007+008, DR Restore, Lo
         phone: '+1 307 555 0199',
         companyName: 'Helios Global',
         consultationType: 'video',
-        scheduledDate: '2026-12-18',
+        scheduledDate: futureWeekday(),
         scheduledTimeSlot: '10:00 AM - 10:30 AM',
         clientTimezone: 'America/Denver',
         privacyConsent: true,

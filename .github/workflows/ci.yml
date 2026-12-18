@@ -27,7 +27,7 @@ jobs:
           node-version: '22'
 
       - name: Install dependencies
-        run: if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+        run: npm ci --no-audit --no-fund
 
       - name: Verify clean URL routing architecture (source regression gate)
         run: npm run verify:routing
@@ -63,7 +63,7 @@ jobs:
           fi
           echo "PASS: Zero forbidden secrets, sensitive artifacts, localhost API URLs, legacy domains, or internal emails in dist/."
 
-      - name: Verify SQL migration hygiene (additive, idempotent, RLS enabled, 001-009)
+      - name: Verify SQL migration hygiene (additive, idempotent, RLS enabled, 001-011)
         run: |
           for f in supabase/migrations/*.sql; do
             echo "Checking $f"
@@ -79,7 +79,9 @@ jobs:
           grep -q "dti_set_updated_at_timestamp" supabase/migrations/008_ai_frontdesk_durability_hardening.sql
           grep -q "admin_revoked_sessions" supabase/migrations/009_operational_hardening_and_durable_governance.sql
           grep -q "purge_expired_admin_revoked_sessions" supabase/migrations/009_operational_hardening_and_durable_governance.sql
-          echo "PASS: SQL migrations 001-009 present and verified."
+          grep -q "claim_frontdesk_human_agent" supabase/migrations/010_frontdesk_unified_receptionist_and_agents.sql
+          grep -q "REVOKE ALL ON FUNCTION public.claim_retryable_notifications" supabase/migrations/011_recovery_rpc_security.sql
+          echo "PASS: SQL migration source inventory 001-011 present (not a database execution test)."
 
       - name: Run unit test suite
         run: npm run test:unit
@@ -92,3 +94,17 @@ jobs:
 
       - name: Verify production server bundle compilation
         run: npm run build:server
+
+
+  python-inference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Compile inference source and run CPU-safe unit tests
+        run: |
+          python -m compileall -q services/ai-inference/app
+          python -m unittest discover -s services/ai-inference/tests -p 'test_*.py' -v
