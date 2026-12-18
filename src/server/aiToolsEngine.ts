@@ -787,7 +787,7 @@ export class AIToolsExecutor {
     }
 
     try {
-      const bookedSlots = await this.db.getBookedSlotsForDate(dateStr);
+      const bookedSlots = await this.db.getBookedSlotsForDate(dateStr, timezone);
       const availableSlots = ALLOWED_APPOINTMENT_SLOTS.filter((slot) => !bookedSlots.includes(slot));
       return {
         ok: true,
@@ -862,7 +862,7 @@ export class AIToolsExecutor {
     // Check real DB slot conflicts before preparing
     let availabilityVerified = false;
     try {
-      const bookedSlots = await this.db.getBookedSlotsForDate(validated.data.scheduledDate);
+      const bookedSlots = await this.db.getBookedSlotsForDate(validated.data.scheduledDate, validated.data.clientTimezone);
       availabilityVerified = true;
       if (bookedSlots.includes(validated.data.scheduledTimeSlot)) {
         const alternatives = ALLOWED_APPOINTMENT_SLOTS.filter((s) => !bookedSlots.includes(s));

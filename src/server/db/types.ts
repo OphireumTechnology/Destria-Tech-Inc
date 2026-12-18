@@ -318,7 +318,7 @@ export interface DatabaseRepository {
     status?: string;
   }): Promise<{ records: SolutionRequestRecord[]; total: number }>;
 
-  getBookedSlotsForDate(scheduledDate: string): Promise<string[]>;
+  getBookedSlotsForDate(scheduledDate: string, timezone?: string, excludeReference?: string): Promise<string[]>;
   createAppointment(input: CreateAppointmentInput): Promise<{
     record: AppointmentRecord;
     created: boolean;
@@ -337,7 +337,7 @@ export interface DatabaseRepository {
     patch: Partial<
       Pick<
         AppointmentRecord,
-        'scheduledDate' | 'scheduledTimeSlot' | 'status' | 'meetingLink' | 'calendarSyncStatus' | 'calendarEventId' | 'notes'
+        'scheduledDate' | 'scheduledTimeSlot' | 'utcScheduledAt' | 'status' | 'meetingLink' | 'calendarSyncStatus' | 'calendarEventId' | 'notes'
       >
     >
   ): Promise<AppointmentRecord>;

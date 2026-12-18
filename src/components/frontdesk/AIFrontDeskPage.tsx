@@ -342,7 +342,7 @@ export const AIFrontDeskPage: React.FC = () => {
   // Load available consultation slots when date changes
   useEffect(() => {
     if (!scheduleConsultation || !consultDate) return;
-    fetch(apiUrl(`/api/appointments/availability?date=${encodeURIComponent(consultDate)}`))
+    fetch(apiUrl(`/api/appointments/availability?date=${encodeURIComponent(consultDate)}&timezone=${encodeURIComponent(clientTimezone)}`))
       .then((r) => r.json())
       .then((data) => {
         const slots = Array.isArray(data.availableSlots) ? data.availableSlots : [];
@@ -354,7 +354,7 @@ export const AIFrontDeskPage: React.FC = () => {
       .catch(() => {
         setAvailableSlots([]);
       });
-  }, [scheduleConsultation, consultDate, selectedSlot]);
+  }, [scheduleConsultation, consultDate, selectedSlot, clientTimezone]);
 
   // Wire voice service callbacks
   useEffect(() => {

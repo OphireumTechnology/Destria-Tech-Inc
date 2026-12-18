@@ -502,6 +502,15 @@ export function createApp(deps: AppDependencies = {}): {
               : path.resolve(process.cwd(), '.portal-data'),
         }));
 
+  async function allowApiRate(kind: 'ai' | 'inquiry' | 'admin', ip: string): Promise<boolean> {
+    const limiter = kind === 'ai' ? aiLimiter : kind === 'inquiry' ? inquiryLimiter : adminLoginLimiter;
+    const seconds = kind === 'ai' ? 300 : 900;
+    const hits = deps.rateLimitMaxOverride ?? (kind === 'ai' ? 120 : kind === 'inquiry' ? 12 : 10);
+    if (portalRepo.consumeRateLimit) return portalRepo.consumeRateLimit('api:' + kind + ':' + ip, seconds, hits);
+    if (portalRepo.mode === 'supabase' || (process.env.NODE_ENV === 'production' && portalRepo.mode === 'unconfigured')) return false;
+    return limiter.check(ip);
+  }
+
   // -----------------------------------------------------------------------
   // 2. HEALTH, LIVENESS (/healthz), READINESS (/ready) & CATALOG ENDPOINTS
   // -----------------------------------------------------------------------
@@ -685,7 +694,7 @@ export function createApp(deps: AppDependencies = {}): {
   // -----------------------------------------------------------------------
   app.post('/api/admin/auth/login', async (req: Request & { correlationId?: string }, res: Response) => {
     const clientIp = getClientIp(req);
-    if (!adminLoginLimiter.check(clientIp)) {
+    if (!await allowApiRate('admin', clientIp)) {
       res.status(429).json({
         success: false,
         error: 'Too many authentication attempts. Please wait 15 minutes.',
@@ -1301,6 +1310,9 @@ export function createApp(deps: AppDependencies = {}): {
           typeof req.headers['idempotency-key'] === 'string'
             ? req.headers['idempotency-key'].trim()
             : '';
+        if (portalRepo.mode === 'supabase' && !sanitizePlainText(req.body?.idempotencyKey || headerIdemp, 120)) {
+          res.status(400).json({ success:false,error:'Stable idempotency key required for refunds.' }); return;
+        }
         const idempotencyKey =
           sanitizePlainText(req.body?.idempotencyKey || headerIdemp, 120) ||
           `refund:${payment.id}:${amountMinor}:${crypto.randomUUID().slice(0, 8)}`;
@@ -1323,7 +1335,7 @@ export function createApp(deps: AppDependencies = {}): {
         const actorEmail = req.adminUser?.email || 'admin';
         const actorRole = req.adminUser?.role || 'admin';
         const approvedBy = sanitizePlainText(req.body?.approvedBy, 180) || undefined;
-        if (actorRole !== 'super_admin' && (!approvedBy || approvedBy.toLowerCase() === actorEmail.toLowerCase())) {
+        if (actorRole !== 'super_admin' && (portalRepo.mode === 'supabase' || !approvedBy || approvedBy.toLowerCase() === actorEmail.toLowerCase())) {
           res.status(403).json({
             success: false,
             code: 'REFUND_APPROVAL_REQUIRED',
@@ -1348,6 +1360,9 @@ export function createApp(deps: AppDependencies = {}): {
         const existingRefunds = (await portalRepo.listRefundsByPaymentId?.(payment.id)) || [];
         const duplicateRefund = existingRefunds.find((r) => r.idempotencyKey === idempotencyKey);
         if (duplicateRefund) {
+          if (duplicateRefund.amountMinor !== amountMinor) {
+            res.status(409).json({success:false,error:'Idempotency key was used for a different refund amount.'}); return;
+          }
           res.status(200).json({
             success: true,
             deduplicated: true,
@@ -1363,6 +1378,17 @@ export function createApp(deps: AppDependencies = {}): {
           return;
         }
 
+        if (portalRepo.mode === 'supabase') {
+          if (!portalRepo.reserveAuthorizedRefund || !portalRepo.recordAuthorizedRefund) throw new DatabaseUnavailableError('Durable refund reservation unavailable.');
+          const reservation = await portalRepo.reserveAuthorizedRefund({
+            paymentId: payment.id, orderId: payment.orderId, provider: payment.provider,
+            amountMinor, currency: payment.currency, reason, idempotencyKey,
+            requestedBy: actorEmail, approvedBy: actorEmail,
+          });
+          if (!reservation.created) {
+            res.status(200).json({ success:true, deduplicated:true, refund:reservation.refund, payment }); return;
+          }
+        }
         const gatewayRefund = await adapter.initiateRefund({
           providerTransactionId: payment.providerTransactionId || '',
           amountMinor,
@@ -1376,7 +1402,7 @@ export function createApp(deps: AppDependencies = {}): {
             ? 'succeeded'
             : gatewayRefund.status === 'pending'
             ? 'pending'
-            : 'failed';
+            : portalRepo.mode === 'supabase' ? 'pending' : 'failed';
 
         const recorded = await portalRepo.recordAuthorizedRefund?.({
           paymentId: payment.id,
@@ -1413,7 +1439,7 @@ export function createApp(deps: AppDependencies = {}): {
         });
 
         if (mappedStatus === 'pending') {
-          res.status(202).json({ success: true, pending: true, refund: recorded?.refund, gatewayStatus: 'pending' });
+          res.status(202).json({ success: true, pending: true, refund: recorded?.refund, gatewayStatus: gatewayRefund.status, reconciliationRequired: true });
           return;
         }
         if (!gatewayRefund.refunded || mappedStatus !== 'succeeded') {
@@ -1440,6 +1466,17 @@ export function createApp(deps: AppDependencies = {}): {
     }
   );
 
+  app.post('/api/admin/portal/files/:fileId/rescan',authService.requireAdmin,
+    async (req:AuthenticatedAdminRequest,res:Response,next:NextFunction)=>{
+      try {
+        if(!portalRepo.rescanAttachment) {res.status(503).json({success:false,error:'Durable scanner unavailable.'});return;}
+        const file=await portalRepo.rescanAttachment(sanitizePlainText(req.params.fileId,120));
+        if(!file){res.status(404).json({success:false,error:'File not found.'});return;}
+        await db.writeAuditLog({correlationId:req.correlationId,actor:req.adminUser?.email||'admin',actorRole:req.adminUser?.role||'admin',
+          action:'admin_rescan_attachment',entityType:'project_attachments',entityId:file.id,details:{scanStatus:file.scanStatus}});
+        res.json({success:true,file});
+      }catch(error){next(error);}
+    });
   // Admin Malware Scan Verdict Clearance / Quarantine Control (ERR-013)
   app.post(
     '/api/admin/portal/files/:fileId/scan-status',
@@ -1604,7 +1641,7 @@ export function createApp(deps: AppDependencies = {}): {
     async (req: Request & { correlationId?: string }, res: Response, next: NextFunction) => {
       try {
         const clientIp = getClientIp(req);
-        if (!inquiryLimiter.check(clientIp)) {
+        if (!await allowApiRate('inquiry', clientIp)) {
           res.status(429).json({
             success: false,
             error:
@@ -1828,7 +1865,7 @@ export function createApp(deps: AppDependencies = {}): {
       requestedTz && isValidIanaTimezone(requestedTz) ? requestedTz : 'America/Denver';
 
     try {
-      const bookedSlots = await db.getBookedSlotsForDate(dateStr);
+      const bookedSlots = await db.getBookedSlotsForDate(dateStr, effectiveTimezone);
       const availableSlots = ALLOWED_APPOINTMENT_SLOTS.filter((slot) => !bookedSlots.includes(slot));
       res.json({
         success: true,
@@ -1868,7 +1905,7 @@ export function createApp(deps: AppDependencies = {}): {
     async (req: Request & { correlationId?: string }, res: Response, next: NextFunction) => {
       try {
         const clientIp = getClientIp(req);
-        if (!inquiryLimiter.check(clientIp)) {
+        if (!await allowApiRate('inquiry', clientIp)) {
           res.status(429).json({
             success: false,
             error: 'Too many scheduling attempts. Please wait a few minutes.',
@@ -1893,7 +1930,7 @@ export function createApp(deps: AppDependencies = {}): {
         const data = validated.data;
 
         if (!data.idempotencyKey) {
-          const existingBooked = await db.getBookedSlotsForDate(data.scheduledDate);
+          const existingBooked = await db.getBookedSlotsForDate(data.scheduledDate, data.clientTimezone);
           if (existingBooked.includes(data.scheduledTimeSlot)) {
             res.status(409).json({
               success: false,
@@ -2262,7 +2299,11 @@ export function createApp(deps: AppDependencies = {}): {
             res.status(400).json({ success: false, error: 'Valid replacement date and slot are required.' });
             return;
           }
-          const booked = await db.getBookedSlotsForDate(newDate);
+          const normalized = computeEquivalentUtcSlot(newDate, newSlot, existing.clientTimezone);
+          if (!normalized || Date.parse(normalized.startUtcIso) <= Date.now()) {
+            res.status(400).json({ success: false, error: 'Replacement must be a valid future appointment.' }); return;
+          }
+          const booked = await db.getBookedSlotsForDate(newDate, existing.clientTimezone, referenceCode);
           if (booked.includes(newSlot)) {
             res.status(409).json({ success: false, error: 'Requested replacement slot is already booked.' });
             return;
@@ -2283,27 +2324,21 @@ export function createApp(deps: AppDependencies = {}): {
             }
           }
 
-          let nextCalendarStatus: 'synced' | 'pending' | 'failed' | 'unconfigured' = 'pending';
-          let nextStatus: 'confirmed' | 'pending_review' = 'pending_review';
+          const reserved = await db.updateAppointment(referenceCode, {
+            scheduledDate: newDate, scheduledTimeSlot: newSlot, utcScheduledAt: normalized.formattedUtc,
+            status: 'pending_review', calendarSyncStatus: calendarService.isConfigured() ? 'pending' : 'unconfigured',
+          });
+          let updated = reserved;
           if (existing.calendarEventId && calendarService.isConfigured()) {
             const calUpdate = await calendarService.updateConsultationEvent({
-              eventId: existing.calendarEventId,
-              referenceCode,
-              scheduledDate: newDate,
-              scheduledTimeSlot: newSlot,
-              clientTimezone: existing.clientTimezone,
-              correlationId: req.correlationId,
+              eventId: existing.calendarEventId, referenceCode, scheduledDate: newDate,
+              scheduledTimeSlot: newSlot, clientTimezone: existing.clientTimezone, correlationId: req.correlationId,
             });
-            nextCalendarStatus = calUpdate.calendarSyncStatus;
-            nextStatus = calUpdate.synced ? 'confirmed' : 'pending_review';
+            updated = await db.updateAppointment(referenceCode, {
+              status: calUpdate.synced ? 'confirmed' : 'pending_review',
+              calendarSyncStatus: calUpdate.calendarSyncStatus,
+            });
           }
-
-          const updated = await db.updateAppointment(referenceCode, {
-            scheduledDate: newDate,
-            scheduledTimeSlot: newSlot,
-            status: nextStatus,
-            calendarSyncStatus: nextCalendarStatus,
-          });
           const { managementTokenHash: _hidden, ...safeUpdated } = updated;
           res.json({ success: true, appointment: safeUpdated });
           return;
@@ -2321,7 +2356,7 @@ export function createApp(deps: AppDependencies = {}): {
   // -----------------------------------------------------------------------
   app.post('/api/consultant/chat', async (req: Request & { correlationId?: string }, res: Response) => {
     const clientIp = getClientIp(req);
-    if (!aiLimiter.check(clientIp)) {
+    if (!await allowApiRate('ai', clientIp)) {
       res.status(429).json({
         error: 'Rate limit exceeded for AI consultant requests. Please wait a moment before sending another message.',
       });
@@ -2812,7 +2847,7 @@ SECURITY BOUNDARIES:
   // Explicit Client Confirmation Endpoint for Prepared AI Tool Actions
   app.post('/api/consultant/confirm-tool', async (req: Request & { correlationId?: string }, res: Response) => {
     const clientIp = getClientIp(req);
-    if (!inquiryLimiter.check(clientIp)) {
+    if (!await allowApiRate('inquiry', clientIp)) {
       res.status(429).json({ success: false, error: 'Too many confirmation attempts. Please wait a moment.' });
       return;
     }
@@ -2926,9 +2961,9 @@ SECURITY BOUNDARIES:
     });
   });
 
-  app.post('/api/voice/transcription-feedback', (req: Request, res: Response) => {
+  app.post('/api/voice/transcription-feedback', async (req: Request, res: Response) => {
     const clientIp = getClientIp(req);
-    if (!aiLimiter.check(clientIp)) {
+    if (!await allowApiRate('ai', clientIp)) {
       res.status(429).json({ success: false, error: 'Rate limit exceeded.' });
       return;
     }
@@ -2960,7 +2995,7 @@ SECURITY BOUNDARIES:
 
   app.post('/api/voice/process', async (req: Request & { correlationId?: string }, res: Response) => {
     const clientIp = getClientIp(req);
-    if (!aiLimiter.check(clientIp)) {
+    if (!await allowApiRate('ai', clientIp)) {
       res.status(429).json({ error: 'Rate limit exceeded for voice processing.' });
       return;
     }
@@ -3036,7 +3071,7 @@ SECURITY BOUNDARIES:
   app.post('/api/voice/speak', async (req: Request & { correlationId?: string }, res: Response) => {
     const startedAt = Date.now();
     const clientIp = getClientIp(req);
-    if (!aiLimiter.check(clientIp)) {
+    if (!await allowApiRate('ai', clientIp)) {
       res.status(429).json({ success: false, error: 'Rate limit exceeded for voice synthesis.' });
       return;
     }
@@ -3154,7 +3189,7 @@ SECURITY BOUNDARIES:
   app.post('/api/voice/transcribe', async (req: Request & { correlationId?: string }, res: Response) => {
     const startedAt = Date.now();
     const clientIp = getClientIp(req);
-    if (!aiLimiter.check(clientIp)) {
+    if (!await allowApiRate('ai', clientIp)) {
       res.status(429).json({ error: 'Rate limit exceeded for transcription.' });
       return;
     }
@@ -3278,7 +3313,7 @@ SECURITY BOUNDARIES:
   app.patch('/api/frontdesk/session/:sessionId', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const clientIp = getClientIp(req);
-      if (!aiLimiter.check(clientIp)) {
+      if (!await allowApiRate('ai', clientIp)) {
         res.status(429).json({ success: false, error: 'Too many requests.' });
         return;
       }
@@ -3301,7 +3336,7 @@ SECURITY BOUNDARIES:
     async (req: Request & { correlationId?: string }, res: Response, next: NextFunction) => {
       try {
         const clientIp = getClientIp(req);
-        if (!aiLimiter.check(clientIp)) {
+        if (!await allowApiRate('ai', clientIp)) {
           res.status(429).json({ success: false, error: 'Too many requests.' });
           return;
         }
@@ -3346,7 +3381,7 @@ SECURITY BOUNDARIES:
   app.post('/api/frontdesk/session/:sessionId/prepare-submission', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const clientIp = getClientIp(req);
-      if (!inquiryLimiter.check(clientIp)) {
+      if (!await allowApiRate('inquiry', clientIp)) {
         res.status(429).json({ success: false, error: 'Rate limit exceeded. Please wait before retrying.' });
         return;
       }
@@ -3387,7 +3422,7 @@ SECURITY BOUNDARIES:
     async (req: Request & { correlationId?: string }, res: Response, next: NextFunction) => {
       try {
         const clientIp = getClientIp(req);
-        if (!inquiryLimiter.check(clientIp)) {
+        if (!await allowApiRate('inquiry', clientIp)) {
           res.status(429).json({ success: false, error: 'Too many submission attempts. Please wait before retrying.' });
           return;
         }
@@ -3501,7 +3536,7 @@ SECURITY BOUNDARIES:
           }
 
           // Strict double-booking prevention
-          const bookedSlots = await db.getBookedSlotsForDate(scheduledDate);
+          const bookedSlots = await db.getBookedSlotsForDate(scheduledDate, rawTimezone);
           if (bookedSlots.includes(scheduledTimeSlot)) {
             res.status(409).json({
               success: false,
@@ -3713,7 +3748,7 @@ SECURITY BOUNDARIES:
     async (req: Request & { correlationId?: string }, res: Response, next: NextFunction) => {
       try {
         const clientIp = getClientIp(req);
-        if (!inquiryLimiter.check(clientIp)) {
+        if (!await allowApiRate('inquiry', clientIp)) {
           res.status(429).json({ success: false, error: 'Too many escalation requests. Please wait a moment.' });
           return;
         }
@@ -4131,8 +4166,8 @@ SECURITY BOUNDARIES:
     calendarService,
     emailService,
     tokenSigner: frontDeskTokenSigner,
-    checkAiRateLimit: (req) => aiLimiter.check(getClientIp(req)),
-    checkInquiryRateLimit: (req) => inquiryLimiter.check(getClientIp(req)),
+    checkAiRateLimit: (req) => allowApiRate('ai', getClientIp(req)),
+    checkInquiryRateLimit: (req) => allowApiRate('inquiry', getClientIp(req)),
   });
 
   // -----------------------------------------------------------------------

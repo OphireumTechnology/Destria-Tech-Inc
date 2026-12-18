@@ -344,6 +344,11 @@ export function createPortalRouter(options: {
     if (isProd || repo.mode === 'supabase') return false;
     return authLimiter.allow(key);
   }
+  async function allowWrite(key: string) {
+    if (repo.consumeRateLimit) return repo.consumeRateLimit('write:'+key,900,120);
+    if (isProd || repo.mode === 'supabase') return false;
+    return writeLimiter.allow(key);
+  }
   const dummyPasswordHash = hashPassword(crypto.randomBytes(32).toString('hex'));
 
 
@@ -650,6 +655,7 @@ export function createPortalRouter(options: {
       return;
     }
 
+    if (!await allowAuth('login-account:'+email)) { res.status(429).json({ success:false,error:'Too many login attempts.' }); return; }
     const user = await repo.findUserByEmail(email);
     const passwordValid = verifyPassword(password, user?.passwordHash || dummyPasswordHash);
     if (!user || !passwordValid) {
@@ -657,7 +663,7 @@ export function createPortalRouter(options: {
       return;
     }
     if (user.accountStatus === 'closed') {
-      res.status(403).json({ success: false, error: 'This account has been closed.' });
+      res.status(401).json({ success: false, error: 'Invalid email address or password.' });
       return;
     }
 
@@ -686,6 +692,7 @@ export function createPortalRouter(options: {
   });
 
   router.post('/auth/verify-email', async (req: Request, res: Response) => {
+    if (!await allowAuth('verify:'+ (req.ip || 'unknown'))) { res.status(429).json({success:false,error:'Too many verification attempts.'}); return; }
     const token = sanitizeText(req.body?.token, 200);
     if (!token) {
       res.status(400).json({ success: false, error: 'Verification token is required.' });
@@ -744,6 +751,9 @@ export function createPortalRouter(options: {
       res.status(400).json({ success: false, error: 'Enter a valid email address.' });
       return;
     }
+    if (!await allowAuth('recovery-account:'+email)) {
+      res.status(200).json({ success:true,deliveryState:'request_accepted',message:'If an account matches that email, password recovery instructions have been issued.' }); return;
+    }
     const user = await repo.findUserByEmail(email);
     let devResetToken: string | undefined;
     let deliveryStatus:
@@ -784,6 +794,7 @@ export function createPortalRouter(options: {
   });
 
   router.post('/auth/reset-password', async (req: Request, res: Response) => {
+    if (!await allowAuth('reset:'+ (req.ip || 'unknown'))) { res.status(429).json({success:false,error:'Too many recovery attempts.'}); return; }
     const token = sanitizeText(req.body?.token, 200);
     const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
     if (!token || newPassword.length < 8 || newPassword.length > 128) {
@@ -872,6 +883,7 @@ export function createPortalRouter(options: {
       return;
     }
 
+    if (repo.mode === 'supabase' && typeof (req as any).rawBody !== 'string') { res.status(400).json({success:false,error:'Raw webhook body required.'}); return; }
     const rawBody = typeof (req as any).rawBody === 'string' ? (req as any).rawBody : JSON.stringify(req.body || {});
     const verified = adapter.verifyWebhook(req.headers, rawBody, (req.body || {}) as Record<string, unknown>);
     if (!verified.verified || !verified.providerEventId || !verified.orderId || !verified.amountMinor || !verified.currency || !verified.status) {
@@ -879,6 +891,7 @@ export function createPortalRouter(options: {
       return;
     }
 
+    if (repo.mode === 'supabase' && !verified.providerTransactionId) {res.status(422).json({success:false,error:'Provider transaction reference required.'}); return;}
     try {
       const outcome = await repo.recordWebhookAndConfirmPayment({
         provider,
@@ -957,6 +970,12 @@ export function createPortalRouter(options: {
   // =========================================================================
 
   router.use(requirePortalClient);
+  router.use(async (req: PortalAuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (!['GET','HEAD','OPTIONS'].includes(req.method) && !await allowWrite('protected:'+req.portalUser!.id)) {
+      res.status(429).json({success:false,error:'Too many account operations.'}); return;
+    }
+    next();
+  });
   router.use((req: PortalAuthenticatedRequest, res: Response, next: NextFunction) => {
     if (isProd && !req.portalUser?.emailVerified) {
       res.status(403).json({ success: false, code: 'EMAIL_VERIFICATION_REQUIRED', error: 'Verify your email before accessing protected business operations.' });
@@ -1270,7 +1289,7 @@ export function createPortalRouter(options: {
   // Public unapproved catalog checkout is strictly disabled (requires server-verified ApprovedProposal).
   router.post('/checkout', async (req: PortalAuthenticatedRequest, res: Response) => {
     const userId = req.portalUser!.id;
-    if (!writeLimiter.allow(`checkout:${userId}`)) {
+    if (!await allowWrite(`checkout:${userId}`)) {
       res.status(429).json({ success: false, error: 'Too many settlement requests. Please wait briefly.' });
       return;
     }
@@ -1279,6 +1298,7 @@ export function createPortalRouter(options: {
       sanitizeText(req.headers['idempotency-key'], 120) ||
       sanitizeText(req.body?.idempotencyKey, 120) ||
       undefined;
+    if (repo.mode === 'supabase' && !idempotencyKey) { res.status(400).json({success:false,error:'Stable idempotency key required for settlement.'}); return; }
     if (idempotencyKey) {
       const existing = await repo.findOrderByIdempotencyKey(userId, idempotencyKey);
       if (existing) {
@@ -1367,7 +1387,8 @@ export function createPortalRouter(options: {
 
     // ALWAYS compute settlement totals strictly from the server-stored Approved Proposal — NEVER trust browser amounts!
     const ts = new Date().toISOString();
-    const { order, invoice, payment } = await repo.createOrder({
+    const { order, invoice, payment, created } = await repo.createOrder({
+      approvedProposalId: proposal.id,
       userId,
       currency: proposal.currency,
       fxRateSnapshot: proposal.fxRateSnapshot,
@@ -1406,7 +1427,8 @@ export function createPortalRouter(options: {
       ],
     });
 
-    await repo.markProposalAccepted(userId, proposal.id, order.id);
+    if (created === false) { res.status(200).json({success:true,deduplicated:true,order,invoice,payment}); return; }
+    if (repo.mode !== 'supabase') await repo.markProposalAccepted(userId, proposal.id, order.id);
 
     const adapter = paymentRegistry.getAdapter(paymentProvider)!;
     const canonicalOrderUrl = buildCanonicalPublicUrl(buildOrderDetailRoute(order.id));
@@ -1726,7 +1748,7 @@ export function createPortalRouter(options: {
 
   router.post('/files/upload', express.json({ limit: '22mb' }), async (req: PortalAuthenticatedRequest, res: Response) => {
     const userId = req.portalUser!.id;
-    if (!writeLimiter.allow(`upload:${userId}`)) {
+    if (!await allowWrite(`upload:${userId}`)) {
       res.status(429).json({ success: false, error: 'Upload rate limit reached. Please wait briefly.' });
       return;
     }
@@ -2108,7 +2130,8 @@ export function createPortalRouter(options: {
     }
     const taken = await repo.findUserByEmail(newEmail);
     if (taken && taken.id !== user.id) {
-      res.status(409).json({ success: false, error: 'That email address is already registered.' });
+      if (isDevHelperEnabled) res.status(409).json({ success: false, error: 'That email address is already registered.' });
+      else res.status(200).json({ success:true, message:'If the address is eligible, verification instructions have been issued.' });
       return;
     }
     const token = crypto.randomBytes(24).toString('hex');
@@ -2125,11 +2148,8 @@ export function createPortalRouter(options: {
       : { deliveryStatus: 'unconfigured' as const, provider: 'resend' };
     res.status(200).json({
       success: true,
-      emailDelivery: emailDispatch,
-      message:
-        emailDispatch.deliveryStatus === 'provider_accepted'
-          ? 'Verification email accepted for delivery to confirm your new email address.'
-          : 'Verification code issued to confirm your new email address.',
+      ...(isDevHelperEnabled ? { emailDelivery: emailDispatch } : {}),
+      message: 'If the address is eligible, verification instructions have been issued.',
       ...(isDevHelperEnabled ? { devEmailChangeToken: token } : {}),
     });
   });

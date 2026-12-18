@@ -1,3 +1,5 @@
+import { scanPortalUpload } from './malwareScanner';
+import { corporateIdentity } from '../../data/companyConfig';
 import crypto from 'crypto';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { DatabaseUnavailableError } from '../db/types';
@@ -7,10 +9,13 @@ import {
   ClientActivityLogRecord,
   ClientAddressRecord,
   CreditWalletRecord,
+  CreditTransactionRecord,
+  CreditTransactionType,
   CustomPackageInquiryRecord,
   FileScanStatus,
   NotificationRecord,
   OrderRecord,
+  InvoiceRecord,
   PaymentProviderId,
   PaymentRecord,
   PaymentRefundRecord,
@@ -23,6 +28,8 @@ import {
   ProductCategoryRecord,
   ProductRecord,
   ProjectAttachmentRecord,
+  ProjectRecord,
+  SubscriptionRecord,
   USD_TO_PHP_REFERENCE_RATE,
 } from './types';
 
@@ -301,37 +308,12 @@ export class SupabasePortalRepository extends LocalPortalRepository {
       pendingCredits: Number(data.pending_credits), expiringCredits: Number(data.expiring_credits), updatedAt: String(data.updated_at) };
   }
 
-  public override async verifyEmailByTokenHash(tokenHash: string): Promise<PortalUserRecord | null> {
-    const { data, error } = await this.client
-      .from('portal_auth_users')
-      .select('*')
-      .eq('email_verification_token_hash', tokenHash)
-      .maybeSingle();
-    this.assertDbOk(error, 'verifyEmailByTokenHash.select');
-    if (!data) return null;
-
-    if (
-      data.email_verification_expires_at &&
-      new Date(data.email_verification_expires_at).getTime() < Date.now()
-    ) {
-      return null;
-    }
-
-    const { data: updated, error: updateErr } = await this.client
-      .from('portal_auth_users')
-      .update({
-        email_verified: true,
-        email_verification_token_hash: null,
-        email_verification_expires_at: null,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', data.id)
-      .select('*')
-      .single();
-    this.assertDbOk(updateErr, 'verifyEmailByTokenHash.update');
-    return mapAuthUserRow(updated);
+  private async consumeAuthToken(kind:string, tokenHash:string, passwordHash?:string, userId?:string) {
+    const {data,error}=await this.client.rpc('dti_consume_auth_token',{p_kind:kind,p_token:tokenHash,p_password:passwordHash||null,p_user:userId||null});
+    if (error?.code==='23505') return null;
+    this.assertDbOk(error,'consumeAuthToken');return data ? mapAuthUserRow(data) : null;
   }
-
+  public override async verifyEmailByTokenHash(tokenHash:string) {return this.consumeAuthToken('verify',tokenHash);}
   public override async setVerificationToken(
     userId: string,
     tokenHash: string,
@@ -364,42 +346,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
     this.assertDbOk(error, 'setResetToken');
   }
 
-  public override async resetPasswordByTokenHash(
-    tokenHash: string,
-    newPasswordHash: string
-  ): Promise<PortalUserRecord | null> {
-    const { data, error } = await this.client
-      .from('portal_auth_users')
-      .select('*')
-      .eq('password_reset_token_hash', tokenHash)
-      .maybeSingle();
-    this.assertDbOk(error, 'resetPasswordByTokenHash.select');
-    if (!data) return null;
-
-    if (
-      data.password_reset_expires_at &&
-      new Date(data.password_reset_expires_at).getTime() < Date.now()
-    ) {
-      return null;
-    }
-
-    const { data: updated, error: updateErr } = await this.client
-      .from('portal_auth_users')
-      .update({
-        password_hash: newPasswordHash,
-        password_reset_token_hash: null,
-        password_reset_expires_at: null,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', data.id)
-      .select('*')
-      .single();
-    this.assertDbOk(updateErr, 'resetPasswordByTokenHash.update');
-
-    await this.revokeAllUserSessions(String(data.id));
-    return mapAuthUserRow(updated);
-  }
-
+  public override async resetPasswordByTokenHash(tokenHash:string,newPasswordHash:string) {return this.consumeAuthToken('reset',tokenHash,newPasswordHash);}
   public override async updatePassword(userId: string, newPasswordHash: string): Promise<void> {
     const { error } = await this.client
       .from('portal_auth_users')
@@ -429,43 +376,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
     this.assertDbOk(error, 'requestEmailChange');
   }
 
-  public override async confirmEmailChange(
-    userId: string,
-    tokenHash: string
-  ): Promise<PortalUserRecord | null> {
-    const { data, error } = await this.client
-      .from('portal_auth_users')
-      .select('*')
-      .eq('id', userId)
-      .eq('pending_email_token_hash', tokenHash)
-      .maybeSingle();
-    this.assertDbOk(error, 'confirmEmailChange.select');
-    if (!data || !data.pending_email) return null;
-
-    if (
-      data.pending_email_expires_at &&
-      new Date(data.pending_email_expires_at).getTime() < Date.now()
-    ) {
-      return null;
-    }
-
-    const { data: updated, error: updateErr } = await this.client
-      .from('portal_auth_users')
-      .update({
-        email: data.pending_email,
-        email_verified: true,
-        pending_email: null,
-        pending_email_token_hash: null,
-        pending_email_expires_at: null,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', userId)
-      .select('*')
-      .single();
-    this.assertDbOk(updateErr, 'confirmEmailChange.update');
-    return mapAuthUserRow(updated);
-  }
-
+  public override async confirmEmailChange(userId:string,tokenHash:string) {return this.consumeAuthToken('email',tokenHash,undefined,userId);}
   public override async requestAccountClosure(
     userId: string,
     reason: string
@@ -739,9 +650,8 @@ export class SupabasePortalRepository extends LocalPortalRepository {
       .select('*, product_packages(*)')
       .eq('is_active', true);
 
-    if (error || !prodRows || prodRows.length === 0) {
-      return super.listProducts(filters);
-    }
+    this.assertDbOk(error,'listProducts');
+    if (!prodRows?.length) return [];
 
     const now = new Date().toISOString();
     let items: ProductRecord[] = prodRows.map((p: any) => ({
@@ -806,6 +716,13 @@ export class SupabasePortalRepository extends LocalPortalRepository {
   public override async getProductBySlug(slug: string): Promise<ProductRecord | null> {
     const products = await this.listProducts();
     return products.find((p) => p.slug === slug) || null;
+  }
+
+  public override async getPackageById(packageId:string) {
+    for (const product of await this.listProducts()) {
+      const pkg=product.packages.find(p=>p.id===packageId);if(pkg) return {product,pkg};
+    }
+    return null;
   }
 
   // -------------------------------------------------------------------------
@@ -1076,7 +993,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
         order_id: record.orderId || null,
         ticket_id: record.ticketId || null,
         file_name: record.fileName,
-        stored_file_name: storagePath,
+        storage_path: storagePath,
         mime_type: record.mimeType,
         extension: record.extension,
         size_bytes: record.sizeBytes,
@@ -1098,7 +1015,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
       orderId: data.order_id || undefined,
       ticketId: data.ticket_id || undefined,
       fileName: String(data.file_name),
-      storedFileName: String(data.stored_file_name),
+      storedFileName: String(data.storage_path),
       mimeType: String(data.mime_type),
       extension: String(data.extension),
       sizeBytes: Number(data.size_bytes),
@@ -1133,7 +1050,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
       orderId: r.order_id || undefined,
       ticketId: r.ticket_id || undefined,
       fileName: String(r.file_name),
-      storedFileName: String(r.stored_file_name),
+      storedFileName: String(r.storage_path),
       mimeType: String(r.mime_type),
       extension: String(r.extension),
       sizeBytes: Number(r.size_bytes),
@@ -1162,7 +1079,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
 
     const { data: blob, error: dlErr } = await this.client.storage
       .from(this.storageBucket)
-      .download(String(data.stored_file_name));
+      .download(String(data.storage_path));
     this.assertDbOk(dlErr, 'getAttachmentById.storageDownload');
     if (!blob) return null;
 
@@ -1179,7 +1096,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
         orderId: data.order_id || undefined,
         ticketId: data.ticket_id || undefined,
         fileName: String(data.file_name),
-        storedFileName: String(data.stored_file_name),
+        storedFileName: String(data.storage_path),
         mimeType: String(data.mime_type),
         extension: String(data.extension),
         sizeBytes: Number(data.size_bytes),
@@ -1200,7 +1117,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
   // -------------------------------------------------------------------------
   public override async listNotifications(userId: string): Promise<NotificationRecord[]> {
     const { data, error } = await this.client
-      .from('portal_notifications')
+      .from('notifications')
       .select('*')
       .eq('user_id', userId)
       .order('created_at', { ascending: false })
@@ -1222,13 +1139,13 @@ export class SupabasePortalRepository extends LocalPortalRepository {
     input: Omit<NotificationRecord, 'id' | 'isRead' | 'createdAt'>
   ): Promise<NotificationRecord> {
     const { data, error } = await this.client
-      .from('portal_notifications')
+      .from('notifications')
       .insert({
         user_id: input.userId,
         type: input.type,
         title: input.title,
         body: input.body,
-        link_path: input.linkPath || null,
+        link_path: input.linkPath || '/portal/dashboard',
         is_read: false,
       })
       .select('*')
@@ -1251,7 +1168,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
     notificationId: string
   ): Promise<boolean> {
     const { data, error } = await this.client
-      .from('portal_notifications')
+      .from('notifications')
       .update({ is_read: true })
       .eq('id', notificationId)
       .eq('user_id', userId)
@@ -1262,7 +1179,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
 
   public override async markAllNotificationsRead(userId: string): Promise<void> {
     const { error } = await this.client
-      .from('portal_notifications')
+      .from('notifications')
       .update({ is_read: true })
       .eq('user_id', userId)
       .eq('is_read', false);
@@ -1274,7 +1191,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
     limit = 30
   ): Promise<ClientActivityLogRecord[]> {
     const { data, error } = await this.client
-      .from('portal_activities')
+      .from('client_activity_logs')
       .select('*')
       .eq('user_id', userId)
       .order('created_at', { ascending: false })
@@ -1295,7 +1212,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
     input: Omit<ClientActivityLogRecord, 'id' | 'createdAt'>
   ): Promise<ClientActivityLogRecord> {
     const { data, error } = await this.client
-      .from('portal_activities')
+      .from('client_activity_logs')
       .insert({
         user_id: input.userId,
         event_type: input.eventType,
@@ -1320,34 +1237,94 @@ export class SupabasePortalRepository extends LocalPortalRepository {
   // -------------------------------------------------------------------------
   // Enterprise Payment Lifecycle, Refunds & Quarantine Controls (Migration 005)
   // -------------------------------------------------------------------------
-  public override async getPaymentByIdInternal(paymentId: string): Promise<PaymentRecord | null> {
-    const { data, error } = await this.client
-      .from('payments')
-      .select('*')
-      .eq('id', paymentId)
-      .maybeSingle();
-    this.assertDbOk(error, 'getPaymentByIdInternal');
-    if (!data) return null;
-    return {
-      id: String(data.id),
-      orderId: String(data.order_id),
-      orderNumber: String(data.order_number || ''),
-      userId: String(data.user_id),
-      provider: data.provider as PaymentProviderId,
-      environment: (data.environment || 'sandbox') as 'disabled' | 'sandbox' | 'live',
-      amountMinor: Number(data.amount_minor),
-      currency: data.currency as PortalCurrency,
-      status: data.status as PaymentStatus,
-      providerTransactionId: data.provider_transaction_id || undefined,
-      checkoutUrl: data.checkout_url || undefined,
-      idempotencyKey: String(data.idempotency_key || ''),
-      failureReason: data.failure_reason || undefined,
-      refundedMinor: Number(data.refunded_minor || 0),
-      createdAt: String(data.created_at),
-      updatedAt: String(data.updated_at || data.created_at),
-    };
+  private mapProject(r:any):ProjectRecord {
+    return {id:String(r.id),referenceNumber:r.reference_number,userId:String(r.user_id),orderId:r.order_id||undefined,
+      orderNumber:r.orders?.order_number||undefined,serviceName:r.service_name,title:r.title,description:r.description,objectives:r.objectives,
+      preferredStyle:r.preferred_style,brandRequirements:r.brand_requirements,targetAudience:r.target_audience,
+      deliverableRequirements:r.deliverable_requirements,requestedDeadline:r.requested_deadline,assignedCoordinator:r.assigned_coordinator,
+      assignedTeam:r.assigned_team,currentStage:r.current_stage,progressPercent:Number(r.progress_percent),revisionLimit:Number(r.revision_limit),
+      revisionsUsed:Number(r.revisions_used),approvalHistory:r.approval_history||[],createdAt:String(r.created_at),updatedAt:String(r.updated_at)};
   }
-
+  public override async listProjects(userId:string) {
+    const {data,error}=await this.client.from('projects').select('*,orders(order_number)').eq('user_id',userId).order('updated_at',{ascending:false});
+    this.assertDbOk(error,'listProjects');return (data||[]).map(r=>this.mapProject(r));
+  }
+  public override async getProjectDetail(userId:string,projectId:string): ReturnType<PortalRepository['getProjectDetail']> {
+    const {data,error}=await this.client.from('projects').select('*,orders(order_number)').eq('id',projectId).eq('user_id',userId).maybeSingle();
+    this.assertDbOk(error,'getProjectDetail');if(!data)return null;
+    const [milestones,messages,deliverables,revisions,attachments]=await Promise.all([
+      this.client.from('project_milestones').select('*').eq('project_id',projectId).order('sort_order'),
+      this.client.from('project_messages').select('*').eq('project_id',projectId).eq('user_id',userId).eq('is_internal',false).order('created_at'),
+      this.client.from('project_deliverables').select('*').eq('project_id',projectId).eq('user_id',userId),
+      this.client.from('revision_requests').select('*').eq('project_id',projectId).eq('user_id',userId),
+      this.listAttachments(userId,projectId)
+    ]);
+    for(const r of [milestones,messages,deliverables,revisions])this.assertDbOk(r.error,'getProjectDetail.children');
+    return {project:this.mapProject(data),attachments,
+      milestones:(milestones.data||[]).map(r=>({id:r.id,projectId:r.project_id,stageKey:r.stage_key,title:r.title,status:r.status,completedAt:r.completed_at||undefined,sortOrder:r.sort_order})),
+      messages:(messages.data||[]).map(r=>({id:r.id,projectId:r.project_id,userId:r.user_id,senderRole:r.sender_role,senderName:r.sender_name,body:r.body,attachmentIds:r.attachment_ids||[],isInternal:false,isRead:r.is_read,createdAt:r.created_at})),
+      deliverables:(deliverables.data||[]).map(r=>({id:r.id,projectId:r.project_id,userId:r.user_id,title:r.title,description:r.description,fileId:r.file_id,version:r.version,status:r.status,approvedAt:r.approved_at||undefined,createdAt:r.created_at})),
+      revisions:(revisions.data||[]).map(r=>({id:r.id,revisionNumber:r.revision_number,projectId:r.project_id,userId:r.user_id,deliverableId:r.deliverable_id||undefined,description:r.description,attachmentIds:r.attachment_ids||[],status:r.status,teamResponse:r.team_response||undefined,createdAt:r.created_at,updatedAt:r.updated_at}))};
+  }
+  private mapSubscription(r:any):SubscriptionRecord{return {id:r.id,userId:r.user_id,orderId:r.order_id||undefined,productId:r.product_id,packageId:r.package_id,
+    planName:r.plan_name,status:r.status,currency:r.currency,amountMinor:Number(r.amount_minor),creditsPerCycle:Number(r.credits_per_cycle),inclusions:r.inclusions||[],
+    currentPeriodStart:r.current_period_start||undefined,currentPeriodEnd:r.current_period_end||undefined,cancelRequestedAt:r.cancel_requested_at||undefined,
+    provider:r.provider||undefined,createdAt:r.created_at,updatedAt:r.updated_at};}
+  public override async listSubscriptions(userId:string){const {data,error}=await this.client.from('subscriptions').select('*').eq('user_id',userId);
+    this.assertDbOk(error,'listSubscriptions');return (data||[]).map(r=>this.mapSubscription(r));}
+  public override async requestSubscriptionCancel(userId:string,subscriptionId:string){const {data,error}=await this.client.from('subscriptions')
+    .update({cancel_requested_at:new Date().toISOString(),updated_at:new Date().toISOString()}).eq('id',subscriptionId).eq('user_id',userId).select('*').maybeSingle();
+    this.assertDbOk(error,'requestSubscriptionCancel');return data?this.mapSubscription(data):null;}
+  private mapPayment(data:any,orderNumber=''): PaymentRecord {
+    return {id:String(data.id),orderId:String(data.order_id),orderNumber,userId:String(data.user_id),provider:data.provider,
+      environment:data.environment,amountMinor:Number(data.amount_minor),currency:data.currency,status:data.status,
+      providerTransactionId:data.provider_transaction_id || undefined,checkoutUrl:data.checkout_url || undefined,
+      idempotencyKey:String(data.idempotency_key),failureReason:data.failure_reason || undefined,refundedMinor:Number(data.refunded_minor || 0),
+      createdAt:String(data.created_at),updatedAt:String(data.updated_at)};
+  }
+  private mapInvoice(data:any,orderNumber=''): InvoiceRecord {
+    return {id:String(data.id),invoiceNumber:String(data.invoice_number),orderId:String(data.order_id),orderNumber,userId:String(data.user_id),
+      currency:data.currency,subtotalMinor:Number(data.subtotal_minor),discountMinor:Number(data.discount_minor),taxMinor:Number(data.tax_minor),
+      totalMinor:Number(data.total_minor),paymentStatus:data.payment_status,issuingCompany:data.issuing_company,clientBilling:data.client_billing,
+      lineItems:data.line_items,issuedAt:String(data.issued_at),dueAt:String(data.due_at)};
+  }
+  private async mapOrder(data:any):Promise<OrderRecord> {
+    const {data:items,error}=await this.client.from('order_items').select('*').eq('order_id',data.id);
+    this.assertDbOk(error,'mapOrder.items');
+    return {id:String(data.id),orderNumber:String(data.order_number),userId:String(data.user_id),currency:data.currency,
+      fxRateSnapshot:Number(data.fx_rate_snapshot),subtotalMinor:Number(data.subtotal_minor),discountCode:data.discount_code||undefined,
+      discountMinor:Number(data.discount_minor),taxMinor:Number(data.tax_minor),totalMinor:Number(data.total_minor),paymentProvider:data.payment_provider,
+      paymentStatus:data.payment_status,fulfillmentStatus:data.fulfillment_status,paymentReference:data.payment_reference||undefined,
+      billingDetails:data.billing_details,projectRequirements:data.project_requirements||undefined,cancellationRequested:data.cancellation_requested,
+      cancellationReason:data.cancellation_reason||undefined,idempotencyKey:data.idempotency_key||undefined,timeline:data.timeline||[],
+      createdAt:String(data.created_at),updatedAt:String(data.updated_at),items:(items||[]).map(r=>({id:String(r.id),orderId:String(r.order_id),
+        productId:String(r.product_id),packageId:String(r.package_id),productSlug:r.product_slug,productName:r.product_name,packageName:r.package_name,
+        billingType:r.billing_type,quantity:Number(r.quantity),unitPriceMinor:Number(r.unit_price_minor),lineTotalMinor:Number(r.line_total_minor),
+        creditsAllocated:Number(r.credits_allocated),revisionLimit:Number(r.revision_limit)}))};
+  }
+  public override async createOrder(input:Parameters<PortalRepository['createOrder']>[0]) {
+    if (!input.approvedProposalId) throw new Error('Durable settlement requires approved proposal.');
+    const {data,error}=await this.client.rpc('dti_checkout_proposal',{p:input,p_issuer:{
+      name:corporateIdentity.legalName,registrationNo:corporateIdentity.networkName,address:corporateIdentity.headquarters.fullAddress,email:corporateIdentity.contact.email}});
+    this.assertDbOk(error,'createOrder.atomic');
+    const order=await this.mapOrder(data.order);return {order,invoice:this.mapInvoice(data.invoice,order.orderNumber),payment:this.mapPayment(data.payment,order.orderNumber),created:Boolean(data.created)};
+  }
+  public override async listOrders(userId:string) {const {data,error}=await this.client.from('orders').select('*').eq('user_id',userId).order('created_at',{ascending:false});this.assertDbOk(error,'listOrders');return Promise.all((data||[]).map(r=>this.mapOrder(r)));}
+  public override async getOrderById(userId:string,orderId:string) {const {data,error}=await this.client.from('orders').select('*').eq('user_id',userId).eq('id',orderId).maybeSingle();this.assertDbOk(error,'getOrderById');return data?this.mapOrder(data):null;}
+  public override async requestOrderCancellation(userId:string,orderId:string,reason:string) {
+    const {data,error}=await this.client.from('orders').update({cancellation_requested:true,cancellation_reason:reason,updated_at:new Date().toISOString()}).eq('id',orderId).eq('user_id',userId).select('*').maybeSingle();
+    this.assertDbOk(error,'requestOrderCancellation');return data?this.mapOrder(data):null;
+  }
+  public override async getOrderByIdInternal(orderId:string) {const {data,error}=await this.client.from('orders').select('*').eq('id',orderId).maybeSingle();this.assertDbOk(error,'getOrderByIdInternal');return data?this.mapOrder(data):null;}
+  public override async findOrderByIdempotencyKey(userId:string,key:string) {const {data,error}=await this.client.from('orders').select('*').eq('user_id',userId).eq('idempotency_key',key).maybeSingle();this.assertDbOk(error,'findOrderByIdempotencyKey');return data?this.mapOrder(data):null;}
+  public override async listPayments(userId:string) {const {data,error}=await this.client.from('payments').select('*,orders(order_number)').eq('user_id',userId);this.assertDbOk(error,'listPayments');return (data||[]).map(r=>this.mapPayment(r,r.orders?.order_number||''));}
+  public override async listInvoices(userId:string) {const {data,error}=await this.client.from('invoices').select('*,orders(order_number)').eq('user_id',userId);this.assertDbOk(error,'listInvoices');return (data||[]).map(r=>this.mapInvoice(r,r.orders?.order_number||''));}
+  public override async getInvoiceById(userId:string,invoiceId:string) {const {data,error}=await this.client.from('invoices').select('*,orders(order_number)').eq('user_id',userId).eq('id',invoiceId).maybeSingle();this.assertDbOk(error,'getInvoiceById');return data?this.mapInvoice(data,data.orders?.order_number||''):null;}
+  public override async getPaymentByIdInternal(paymentId:string) {const {data,error}=await this.client.from('payments').select('*,orders(order_number)').eq('id',paymentId).maybeSingle();this.assertDbOk(error,'getPaymentByIdInternal');return data?this.mapPayment(data,data.orders?.order_number||''):null;}
+  public override async recordWebhookAndConfirmPayment(input:Parameters<PortalRepository['recordWebhookAndConfirmPayment']>[0]) {
+    const {data,error}=await this.client.rpc('dti_confirm_payment_event',{p:input});this.assertDbOk(error,'paymentWebhook.atomic');
+    return {deduplicated:Boolean(data.deduplicated),order:(await this.getOrderByIdInternal(String(data.orderId)))||undefined,creditsAllocated:Number(data.creditsAllocated)};
+  }
   public override async updatePaymentInitiation(
     paymentId: string,
     patch: {
@@ -1378,138 +1355,41 @@ export class SupabasePortalRepository extends LocalPortalRepository {
     return this.getPaymentByIdInternal(paymentId);
   }
 
-  public override async recordAuthorizedRefund(input: {
-    paymentId: string;
-    orderId: string;
-    provider: PaymentProviderId;
-    providerTransactionId?: string;
-    providerRefundId?: string;
-    amountMinor: number;
-    currency: PortalCurrency;
-    reason: string;
-    status: 'pending' | 'succeeded' | 'failed';
-    idempotencyKey: string;
-    requestedBy: string;
-    approvedBy?: string;
-  }): Promise<{
-    refund: PaymentRefundRecord;
-    payment?: PaymentRecord;
-    order?: OrderRecord;
-    deduplicated: boolean;
-  }> {
-    if (!Number.isInteger(input.amountMinor) || input.amountMinor <= 0) {
-      throw new Error('Refund amountMinor must be a positive integer in minor currency units.');
-    }
-
-    const mapRefund = (row: any): PaymentRefundRecord => ({
-      id: String(row.id),
-      paymentId: String(row.payment_id),
-      orderId: String(row.order_id),
-      provider: row.provider as PaymentProviderId,
-      providerTransactionId: row.provider_transaction_id || undefined,
-      providerRefundId: row.provider_refund_id || undefined,
-      amountMinor: Number(row.amount_minor),
-      currency: row.currency as PortalCurrency,
-      reason: String(row.reason),
-      status: row.status as 'pending' | 'succeeded' | 'failed',
-      idempotencyKey: String(row.idempotency_key),
-      requestedBy: String(row.requested_by),
-      approvedBy: row.approved_by || undefined,
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at || row.created_at),
-    });
-
-    const payment = await this.getPaymentByIdInternal(input.paymentId);
-    if (!payment) {
-      throw new Error('Payment record not found.');
-    }
-
-    const remaining = payment.amountMinor - (payment.refundedMinor || 0);
-    if (input.status !== 'failed' && input.amountMinor > remaining) {
-      throw new Error(
-        `Requested refund (${input.amountMinor}) exceeds remaining refundable minor units (${remaining}).`
-      );
-    }
-
-    const { data, error } = await this.client
-      .from('portal_payment_refunds')
-      .insert({
-        payment_id: input.paymentId,
-        order_id: input.orderId,
-        provider: input.provider,
-        provider_transaction_id: input.providerTransactionId || null,
-        provider_refund_id: input.providerRefundId || null,
-        amount_minor: input.amountMinor,
-        currency: input.currency,
-        reason: input.reason.trim(),
-        status: input.status,
-        idempotency_key: input.idempotencyKey,
-        requested_by: input.requestedBy,
-        approved_by: input.approvedBy || null,
-      })
-      .select('*')
-      .single();
-
-    if (error && (error as any).code === '23505') {
-      const { data: existing, error: fetchErr } = await this.client
-        .from('portal_payment_refunds')
-        .select('*')
-        .eq('idempotency_key', input.idempotencyKey)
-        .maybeSingle();
-      this.assertDbOk(fetchErr, 'recordAuthorizedRefund.dedupeFetch');
-      if (existing) {
-        return {
-          refund: mapRefund(existing),
-          payment,
-          order: (await this.getOrderByIdInternal(input.orderId)) || undefined,
-          deduplicated: true,
-        };
-      }
-    }
-    this.assertDbOk(error, 'recordAuthorizedRefund.insert');
-
-    let updatedPayment = payment;
-    if (input.status === 'succeeded') {
-      const nextRefundedMinor = Math.min(
-        payment.amountMinor,
-        (payment.refundedMinor || 0) + input.amountMinor
-      );
-      const nextStatus: PaymentStatus =
-        nextRefundedMinor >= payment.amountMinor ? 'refunded' : 'partially_refunded';
-      const nowIso = new Date().toISOString();
-      const { error: payErr } = await this.client
-        .from('payments')
-        .update({
-          refunded_minor: nextRefundedMinor,
-          status: nextStatus,
-          updated_at: nowIso,
-        })
-        .eq('id', input.paymentId);
-      this.assertDbOk(payErr, 'recordAuthorizedRefund.updatePayment');
-
-      const orderPatch: Record<string, unknown> = {
-        payment_status: nextStatus,
-        updated_at: nowIso,
-      };
-      if (nextStatus === 'refunded') {
-        orderPatch.fulfillment_status = 'cancelled';
-      }
-      const { error: ordErr } = await this.client
-        .from('orders')
-        .update(orderPatch)
-        .eq('id', input.orderId);
-      this.assertDbOk(ordErr, 'recordAuthorizedRefund.updateOrder');
-
-      const refreshed = await this.getPaymentByIdInternal(input.paymentId);
-      if (refreshed) updatedPayment = refreshed;
-    }
-
-    return {
-      refund: mapRefund(data),
-      payment: updatedPayment,
-      order: (await this.getOrderByIdInternal(input.orderId)) || undefined,
-      deduplicated: false,
-    };
+  private mapRefund(row: any): PaymentRefundRecord {
+    return { id:String(row.id), paymentId:String(row.payment_id), orderId:String(row.order_id), provider:row.provider,
+      providerTransactionId:row.provider_transaction_id || undefined, providerRefundId:row.provider_refund_id || undefined,
+      amountMinor:Number(row.amount_minor),currency:row.currency,reason:String(row.reason),status:row.status,
+      idempotencyKey:String(row.idempotency_key),requestedBy:String(row.requested_by),approvedBy:row.approved_by || undefined,
+      createdAt:String(row.created_at),updatedAt:String(row.updated_at) };
+  }
+  public async reserveAuthorizedRefund(input: Parameters<NonNullable<PortalRepository['reserveAuthorizedRefund']>>[0]) {
+    const {data,error}=await this.client.rpc('dti_reserve_refund',{p:input});
+    this.assertDbOk(error,'reserveAuthorizedRefund');
+    return {refund:this.mapRefund(data.refund),created:Boolean(data.created)};
+  }
+  public override async recordAuthorizedRefund(input: Parameters<NonNullable<PortalRepository['recordAuthorizedRefund']>>[0]) {
+    const {data,error}=await this.client.rpc('dti_finalize_refund',{p:input});
+    this.assertDbOk(error,'recordAuthorizedRefund.atomic');
+    return {refund:this.mapRefund(data.refund),payment:(await this.getPaymentByIdInternal(input.paymentId)) || undefined,
+      deduplicated:Boolean(data.deduplicated)};
+  }
+  private mapCredit(row:any): CreditTransactionRecord {
+    return {id:String(row.id),userId:String(row.user_id), transactionType:row.transaction_type,amount:Number(row.amount),
+      balanceAfter:Number(row.balance_after),relatedOrderId:row.related_order_id || undefined,
+      relatedProjectId:row.related_project_id || undefined,description:String(row.description),
+      idempotencyKey:row.idempotency_key || undefined,createdAt:String(row.created_at)};
+  }
+  public override async listCreditTransactions(userId:string): Promise<CreditTransactionRecord[]> {
+    const {data,error}=await this.client.from('credit_transactions').select('*').eq('user_id',userId).order('created_at',{ascending:false});
+    this.assertDbOk(error,'listCreditTransactions');return (data || []).map(row=>this.mapCredit(row));
+  }
+  public override async applyCreditLedgerEntry(input:{userId:string;transactionType:CreditTransactionType;amount:number;description:string;relatedOrderId?:string;relatedProjectId?:string;idempotencyKey?:string}) {
+    if (!input.idempotencyKey) throw new Error('Durable credit mutation requires an idempotency key.');
+    const {data,error}=await this.client.rpc('dti_credit_ledger',{p_user:input.userId,p_kind:input.transactionType,p_amount:input.amount,
+      p_description:input.description,p_order:input.relatedOrderId || null,p_project:input.relatedProjectId || null,p_key:input.idempotencyKey});
+    this.assertDbOk(error,'applyCreditLedgerEntry.atomic');const w=data.wallet;
+    return {wallet:{userId:input.userId,availableCredits:Number(w.available_credits),usedCredits:Number(w.used_credits),
+      pendingCredits:Number(w.pending_credits),expiringCredits:Number(w.expiring_credits),updatedAt:String(w.updated_at)},transaction:this.mapCredit(data.transaction)};
   }
 
   public override async listRefundsByPaymentId(paymentId: string): Promise<PaymentRefundRecord[]> {
@@ -1536,6 +1416,24 @@ export class SupabasePortalRepository extends LocalPortalRepository {
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at || row.created_at),
     }));
+  }
+
+  public async rescanAttachment(fileId:string):Promise<ProjectAttachmentRecord|null> {
+    const {data,error}=await this.client.from('project_attachments').select('id,user_id,content_sha256,scan_status').eq('id',fileId).maybeSingle();
+    this.assertDbOk(error,'rescanAttachment.lookup');if(!data)return null;
+    const stored=await this.getAttachmentById(String(data.user_id),fileId);
+    if(!stored)return null;
+    const actual=crypto.createHash('sha256').update(stored.buffer).digest('hex');
+    if(!data.content_sha256 || actual!==data.content_sha256) return this.updateAttachmentScanStatus(fileId,'flagged','File integrity mismatch or missing original digest.');
+    const verdict=await scanPortalUpload(stored.buffer);
+    // A failed scanner never releases a file; retain prior flagged verdict.
+    if (data.scan_status==='flagged' && verdict.status!=='flagged') return stored.record;
+    const {data:changed,error:writeError}=await this.client.from('project_attachments')
+      .update({scan_status:verdict.status,quarantine_reason:verdict.reason||null})
+      .eq('id',fileId).eq('content_sha256',actual).eq('scan_status',data.scan_status).select('id').maybeSingle();
+    this.assertDbOk(writeError,'rescanAttachment.verdict');
+    if(!changed) throw new DatabaseUnavailableError('File changed during scan; retry required.');
+    return {...stored.record,scanStatus:verdict.status,quarantineReason:verdict.reason};
   }
 
   public override async updateAttachmentScanStatus(
@@ -1567,7 +1465,7 @@ export class SupabasePortalRepository extends LocalPortalRepository {
       orderId: data.order_id || undefined,
       ticketId: data.ticket_id || undefined,
       fileName: String(data.file_name),
-      storedFileName: String(data.stored_file_name),
+      storedFileName: String(data.storage_path),
       mimeType: String(data.mime_type),
       extension: String(data.extension),
       sizeBytes: Number(data.size_bytes),

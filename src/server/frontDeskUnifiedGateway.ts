@@ -182,8 +182,8 @@ export interface UnifiedGatewayDependencies {
   calendarService: GoogleCalendarService;
   emailService: TransactionalEmailService;
   tokenSigner: FrontDeskSessionTokenSigner;
-  checkAiRateLimit: (req: Request) => boolean;
-  checkInquiryRateLimit: (req: Request) => boolean;
+  checkAiRateLimit: (req: Request) => boolean | Promise<boolean>;
+  checkInquiryRateLimit: (req: Request) => boolean | Promise<boolean>;
 }
 
 export class FrontDeskUnifiedGateway {
@@ -564,7 +564,7 @@ export function mountFrontDeskUnifiedGateway(
 
   // POST /api/frontdesk/sessions — Create unified voice + chat session
   app.post('/api/frontdesk/sessions', async (req: Request & { correlationId?: string }, res: Response) => {
-    if (!deps.checkAiRateLimit(req)) {
+    if (!await deps.checkAiRateLimit(req)) {
       res.status(429).json({
         error: { code: 'RATE_LIMIT_EXCEEDED', message: 'Too many session requests.', retryable: true },
       });
@@ -667,7 +667,7 @@ export function mountFrontDeskUnifiedGateway(
 
   // POST /api/frontdesk/sessions/:id/messages — Ordered unified chat/text turn
   app.post('/api/frontdesk/sessions/:id/messages', async (req: Request & { correlationId?: string }, res: Response) => {
-    if (!deps.checkAiRateLimit(req)) {
+    if (!await deps.checkAiRateLimit(req)) {
       res.status(429).json({
         error: { code: 'RATE_LIMIT_EXCEEDED', message: 'Rate limit exceeded.', retryable: true },
       });
@@ -751,7 +751,7 @@ export function mountFrontDeskUnifiedGateway(
 
   // POST /api/frontdesk/sessions/:id/voice — Single-turn HTTP audio upload -> local STT -> Unified Gateway -> local TTS
   app.post('/api/frontdesk/sessions/:id/voice', async (req: Request & { correlationId?: string }, res: Response) => {
-    if (!deps.checkAiRateLimit(req)) {
+    if (!await deps.checkAiRateLimit(req)) {
       res.status(429).json({
         error: { code: 'RATE_LIMIT_EXCEEDED', message: 'Rate limit exceeded.', retryable: true },
       });
@@ -913,7 +913,7 @@ export function mountFrontDeskUnifiedGateway(
 
   // POST /api/frontdesk/sessions/:id/escalate — Atomic human-agent handoff or honest callback recommendation
   app.post('/api/frontdesk/sessions/:id/escalate', async (req: Request & { correlationId?: string }, res: Response) => {
-    if (!deps.checkInquiryRateLimit(req)) {
+    if (!await deps.checkInquiryRateLimit(req)) {
       res.status(429).json({
         error: { code: 'RATE_LIMIT_EXCEEDED', message: 'Rate limit exceeded.', retryable: true },
       });
@@ -984,7 +984,7 @@ export function mountFrontDeskUnifiedGateway(
 
   // POST /api/frontdesk/sessions/:id/callback — Idempotent structured callback request
   app.post('/api/frontdesk/sessions/:id/callback', async (req: Request & { correlationId?: string }, res: Response) => {
-    if (!deps.checkInquiryRateLimit(req)) {
+    if (!await deps.checkInquiryRateLimit(req)) {
       res.status(429).json({
         error: { code: 'RATE_LIMIT_EXCEEDED', message: 'Rate limit exceeded.', retryable: true },
       });
@@ -1119,7 +1119,7 @@ export function mountFrontDeskUnifiedGateway(
     }
 
     try {
-      const bookedSlots = await deps.db.getBookedSlotsForDate(date);
+      const bookedSlots = await deps.db.getBookedSlotsForDate(date, timezone);
       const bookedSet = new Set(bookedSlots);
       const slots: Array<{ slot: string; available: boolean; reason?: string }> = [];
 
@@ -1171,7 +1171,7 @@ export function mountFrontDeskUnifiedGateway(
 
   // POST /api/frontdesk/appointments — Transactional booking with explicit clientConfirmed + idempotency
   app.post('/api/frontdesk/appointments', async (req: Request & { correlationId?: string }, res: Response) => {
-    if (!deps.checkInquiryRateLimit(req)) {
+    if (!await deps.checkInquiryRateLimit(req)) {
       res.status(429).json({
         error: { code: 'RATE_LIMIT_EXCEEDED', message: 'Rate limit exceeded.', retryable: true },
       });
@@ -1229,8 +1229,8 @@ export function mountFrontDeskUnifiedGateway(
         ...validated.data,
         referenceCode,
         assignedConsultant: 'DESTRIA Solutions Architecture Team',
-        status: deps.calendarService.isConfigured() ? 'confirmed' : 'pending_review',
-        calendarSyncStatus: deps.calendarService.isConfigured() ? 'synced' : 'pending',
+        status: 'pending_review',
+        calendarSyncStatus: deps.calendarService.isConfigured() ? 'pending' : 'unconfigured',
         idempotencyKey,
         managementTokenHash: tokenHash,
       });
@@ -1260,7 +1260,7 @@ export function mountFrontDeskUnifiedGateway(
         deduplicated,
         referenceCode: created.record.referenceCode,
         managementToken: deduplicated ? undefined : rawToken,
-        appointment: created.record,
+        appointment: { ...created.record, managementTokenHash: undefined },
       });
     } catch (err: any) {
       const isConflict = err?.name === 'ConflictError' || err?.statusCode === 409;

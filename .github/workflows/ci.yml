@@ -143,3 +143,30 @@ jobs:
             psql -v ON_ERROR_STOP=1 -f "$migration"
           done
           psql -v ON_ERROR_STOP=1 -f tests/postgres/registration-acceptance.sql
+          psql -v ON_ERROR_STOP=1 -f tests/postgres/operational-acceptance.sql
+          # Restore only to a fresh disposable CI database; never use a remote URL.
+          psql -v ON_ERROR_STOP=1 -c "CREATE TABLE public.dti_ci_restore_probe (marker text PRIMARY KEY); INSERT INTO public.dti_ci_restore_probe VALUES ('synthetic-recovery-fixture');"
+          pg_dump -Fc -f /tmp/dti-ci-backup.dump
+          createdb dti_restore_acceptance
+          pg_restore --exit-on-error --dbname=dti_restore_acceptance /tmp/dti-ci-backup.dump
+          test "$(psql -d dti_restore_acceptance -Atc 'SELECT marker FROM public.dti_ci_restore_probe')" = synthetic-recovery-fixture
+          psql -d dti_restore_acceptance -v ON_ERROR_STOP=1 -f tests/postgres/registration-acceptance.sql
+          psql -d dti_restore_acceptance -v ON_ERROR_STOP=1 -f tests/postgres/operational-acceptance.sql
+
+  browser-portal-acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - name: Authenticated client and admin Chromium acceptance with synthetic accounts
+        env:
+          CHROME_BIN: /usr/bin/google-chrome
+          NODE_ENV: test
+        run: |
+          test -x "$CHROME_BIN"
+          node --import ./tests/helpers/network-guard.mjs --import tsx tests/browser/portal-smoke.ts
