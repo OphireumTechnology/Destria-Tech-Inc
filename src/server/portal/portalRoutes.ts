@@ -1,3 +1,4 @@
+import { protectAsyncRoutes } from '../utils/asyncRoutes';
 import crypto from 'crypto';
 import express, { NextFunction, Request, Response, Router } from 'express';
 import {
@@ -298,7 +299,7 @@ export function createPortalRouter(options: {
   emailService?: TransactionalEmailService;
   frontDeskStore?: FrontDeskStore;
 }): Router {
-  const router = Router();
+  const router = protectAsyncRoutes(Router());
   const repo = options.repo;
   const emailService = options.emailService;
   const frontDeskStore = options.frontDeskStore;
@@ -935,6 +936,13 @@ export function createPortalRouter(options: {
   // =========================================================================
 
   router.use(requirePortalClient);
+  router.use((req: PortalAuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (isProd && !req.portalUser?.emailVerified) {
+      res.status(403).json({ success: false, code: 'EMAIL_VERIFICATION_REQUIRED', error: 'Verify your email before accessing protected business operations.' });
+      return;
+    }
+    next();
+  });
 
   // Dashboard Overview
   router.get('/dashboard', async (req: PortalAuthenticatedRequest, res: Response) => {

@@ -484,7 +484,7 @@ export function validateInquiryPayload(raw: unknown): {
   };
 }
 
-export function validateAppointmentPayload(raw: unknown): {
+export function validateAppointmentPayload(raw: unknown, nowMs = Date.now()): {
   ok: true;
   data: ValidatedAppointmentPayload;
 } | {
@@ -553,12 +553,8 @@ export function validateAppointmentPayload(raw: unknown): {
     errors.push('Scheduled date must use YYYY-MM-DD format.');
   } else {
     const parsed = new Date(`${scheduledDate}T00:00:00Z`);
-    const today = new Date();
-    today.setUTCHours(0, 0, 0, 0);
-    if (Number.isNaN(parsed.getTime())) {
+    if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== scheduledDate) {
       errors.push('Scheduled date is invalid.');
-    } else if (parsed.getTime() < today.getTime()) {
-      errors.push('Scheduled date cannot be in the past.');
     } else if (parsed.getUTCDay() === 0 || parsed.getUTCDay() === 6) {
       errors.push('Consultations are scheduled on weekdays (Monday to Friday).');
     }
@@ -578,6 +574,10 @@ export function validateAppointmentPayload(raw: unknown): {
     requestedTimezone
   );
 
+  if (!utcComputed || Date.parse(utcComputed.startUtcIso) <= nowMs) {
+    const error = utcComputed ? 'Scheduled date and time cannot be in the past.' : 'Scheduled date or time is invalid or ambiguous in the selected timezone.';
+    return { ok: false, error, errors: [error] };
+  }
   return {
     ok: true,
     data: {
@@ -593,9 +593,9 @@ export function validateAppointmentPayload(raw: unknown): {
       selectedSolution,
       scheduledDate,
       scheduledTimeSlot,
-      utcScheduledAt: utcComputed?.formattedUtc || `${scheduledDate} ${scheduledTimeSlot} (${requestedTimezone})`,
+      utcScheduledAt: utcComputed.formattedUtc,
       durationMinutes: 30,
-      clientTimezone: utcComputed?.validTimezone || requestedTimezone,
+      clientTimezone: utcComputed.validTimezone,
       sourceChannel,
       availabilityVerified,
       notes,

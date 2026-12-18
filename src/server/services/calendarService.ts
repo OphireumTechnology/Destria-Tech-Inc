@@ -210,6 +210,7 @@ export class GoogleCalendarService {
       );
 
       const eventBody: Record<string, unknown> = {
+        id: crypto.createHash('sha256').update(params.referenceCode).digest('hex'),
         summary: `DESTRIA TECH INC Consultation (${params.referenceCode}) - ${params.companyName}`,
         description: `Client: ${params.fullName} (${params.email})\nChannel: ${params.consultationType}\nClient Timezone: ${window.timeZone}\nRef: ${params.referenceCode}`,
         start: { dateTime: window.startUtcIso, timeZone: window.timeZone },

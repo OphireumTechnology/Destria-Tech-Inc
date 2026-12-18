@@ -1,3 +1,4 @@
+import { futureWeekday } from './helpers/futureWeekday';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'crypto';
@@ -926,11 +927,11 @@ describe('DESTRIA TECH INC — Master AI Front Desk Platform Suite (Section 36)'
         assert.equal(hijackRes.status, 400);
 
         // D) Authorized submission WITH consultation slot booking
-        const targetDate = '2026-12-15';
+        const targetDate = futureWeekday();
         const targetSlot = '10:00 AM - 10:30 AM';
         const authRes = await fetch(`${srv.baseUrl}/api/frontdesk/session/${sessionA}/authorize-submission`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'recovery-004-synthetic' },
           body: JSON.stringify({
             clientConfirmed: true,
             confirmationToken: prepData.confirmationToken,
@@ -993,6 +994,23 @@ describe('DESTRIA TECH INC — Master AI Front Desk Platform Suite (Section 36)'
         assert.ok(clientEmail!.text.includes(authData.referenceCode));
         assert.ok(!/Lead Qualification Status|Internal Advisory|Completeness Score:/i.test(clientEmail!.text));
         assert.ok(!/Lead Qualification Status|Internal Advisory|Completeness Score:/i.test(clientEmail!.html));
+
+        const retryPayload = {
+          clientConfirmed: true, confirmationToken: prepData.confirmationToken,
+          scheduleConsultation: true, scheduledDate: targetDate, scheduledTimeSlot: targetSlot,
+          clientTimezone: 'America/New_York', consultationType: 'video', executivePathway: 'cto',
+        };
+        const retryHeaders = { 'Content-Type': 'application/json', 'Idempotency-Key': 'recovery-004-synthetic' };
+        const sameRetry = await fetch(`${srv.baseUrl}/api/frontdesk/session/${sessionA}/authorize-submission`, {
+          method: 'POST', headers: retryHeaders, body: JSON.stringify(retryPayload),
+        });
+        assert.equal(sameRetry.status, 200);
+        assert.equal((await sameRetry.json()).referenceCode, authData.referenceCode);
+        const crossRetry = await fetch(`${srv.baseUrl}/api/frontdesk/session/${sessionB}/authorize-submission`, {
+          method: 'POST', headers: retryHeaders, body: JSON.stringify(retryPayload),
+        });
+        assert.equal(crossRetry.status, 400);
+        assert.equal((await crossRetry.json()).inquiry, undefined);
 
         // E) Single-use token replay must be rejected (400)
         const replayRes = await fetch(`${srv.baseUrl}/api/frontdesk/session/${sessionA}/authorize-submission`, {

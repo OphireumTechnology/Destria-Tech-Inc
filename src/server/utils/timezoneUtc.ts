@@ -42,7 +42,7 @@ function parse12HourClock(label: string): { hour: number; minute: number } | nul
 
 /**
  * Resolves the UTC epoch milliseconds corresponding to a wall-clock datetime in a given IANA timezone.
- * Uses iterative Intl.DateTimeFormat offset computation so DST transitions are handled accurately.
+ * Enumerates nearby offsets and rejects ambiguous or nonexistent wall-clock times.
  */
 function zonedWallClockToUtcDate(
   year: number,
@@ -51,7 +51,7 @@ function zonedWallClockToUtcDate(
   hour: number,
   minute: number,
   timeZone: string
-): Date {
+): Date | null {
   const targetAsUtcMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
 
   const getOffsetMs = (probeMs: number): number => {
@@ -83,14 +83,13 @@ function zonedWallClockToUtcDate(
     return wallAsUtcMs - probeMs;
   };
 
-  let guessMs = targetAsUtcMs;
-  for (let i = 0; i < 3; i++) {
-    const offsetMs = getOffsetMs(guessMs);
-    const refined = targetAsUtcMs - offsetMs;
-    if (refined === guessMs) break;
-    guessMs = refined;
+  const candidates = new Set<number>();
+  for (let hours = -36; hours <= 36; hours += 6) {
+    const offset = getOffsetMs(targetAsUtcMs + hours * 3600_000);
+    const candidate = targetAsUtcMs - offset;
+    if (candidate + getOffsetMs(candidate) === targetAsUtcMs) candidates.add(candidate);
   }
-  return new Date(guessMs);
+  return candidates.size === 1 ? new Date([...candidates][0]) : null;
 }
 
 function pad2(n: number): string {
@@ -119,6 +118,9 @@ export function computeEquivalentUtcSlot(
   const month = Number(dateMatch[2]);
   const day = Number(dateMatch[3]);
 
+  const date = new Date(`${scheduledDate}T00:00:00Z`);
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== scheduledDate) return null;
+
   const slotParts = scheduledTimeSlot.split('-').map((s) => s.trim());
   if (slotParts.length !== 2) return null;
 
@@ -126,9 +128,8 @@ export function computeEquivalentUtcSlot(
   const endClock = parse12HourClock(slotParts[1]);
   if (!startClock || !endClock) return null;
 
-  const validTimezone = isValidIanaTimezone(clientTimezone)
-    ? clientTimezone.trim()
-    : 'America/Denver';
+  if (!isValidIanaTimezone(clientTimezone)) return null;
+  const validTimezone = clientTimezone.trim();
 
   const startUtc = zonedWallClockToUtcDate(
     year,
@@ -147,6 +148,7 @@ export function computeEquivalentUtcSlot(
     validTimezone
   );
 
+  if (!startUtc || !endUtc || endUtc <= startUtc) return null;
   const startDateStr = formatUtcDateOnly(startUtc);
   const endDateStr = formatUtcDateOnly(endUtc);
   const startTimeStr = formatUtcTimeOnly(startUtc);

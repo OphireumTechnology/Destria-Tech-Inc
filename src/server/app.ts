@@ -1,3 +1,4 @@
+import { protectAsyncRoutes } from './utils/asyncRoutes';
 import crypto from 'crypto';
 import express, { Request, Response, NextFunction, Express } from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
@@ -54,7 +55,7 @@ import {
   validateAppointmentPayload,
   validateInquiryPayload,
 } from './validation';
-import { isValidIanaTimezone } from './utils/timezoneUtc';
+import { computeEquivalentUtcSlot, isValidIanaTimezone } from './utils/timezoneUtc';
 import { API_COMPATIBILITY_VERSION } from '../lib/apiClient';
 
 import path from 'path';
@@ -234,7 +235,7 @@ export function createApp(deps: AppDependencies = {}): {
   frontDeskUnifiedGateway: FrontDeskUnifiedGateway;
   allowedOrigins: string[];
 } {
-  const app = express();
+  const app = protectAsyncRoutes(express());
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
@@ -1394,7 +1395,11 @@ export function createApp(deps: AppDependencies = {}): {
           },
         });
 
-        if (!gatewayRefund.refunded) {
+        if (mappedStatus === 'pending') {
+          res.status(202).json({ success: true, pending: true, refund: recorded?.refund, gatewayStatus: 'pending' });
+          return;
+        }
+        if (!gatewayRefund.refunded || mappedStatus !== 'succeeded') {
           res.status(502).json({
             success: false,
             error: gatewayRefund.message,
@@ -1907,23 +1912,6 @@ export function createApp(deps: AppDependencies = {}): {
           }
         }
 
-        const calResult = await calendarService.createConsultationEvent({
-          referenceCode,
-          fullName: data.fullName,
-          email: data.email,
-          companyName: data.companyName,
-          consultationType: data.consultationType,
-          scheduledDate: data.scheduledDate,
-          scheduledTimeSlot: data.scheduledTimeSlot,
-          clientTimezone: data.clientTimezone,
-          location: officeLocation,
-          correlationId: req.correlationId,
-        });
-
-        // Strictly reflect real integration status: never confirm calendar or fabricate Meet links when unconfigured!
-        const status: 'confirmed' | 'pending_review' =
-          calResult.synced && data.availabilityVerified ? 'confirmed' : 'pending_review';
-
         // Distinct Executive Consultation Routing (CEO vs. CTO vs. Solutions Architecture Team)
         const assignedConsultant =
           data.executivePathway === 'ceo'
@@ -1949,12 +1937,12 @@ export function createApp(deps: AppDependencies = {}): {
           utcScheduledAt: data.utcScheduledAt,
           durationMinutes: 30,
           clientTimezone: data.clientTimezone,
-          meetingLink: calResult.synced ? calResult.meetingLink : undefined,
+          meetingLink: undefined,
           meetingLocation: officeLocation,
           assignedConsultant,
-          status,
-          calendarSyncStatus: calResult.calendarSyncStatus,
-          calendarEventId: calResult.eventId,
+          status: 'pending_review' as const,
+          calendarSyncStatus: calendarService.isConfigured() ? 'pending' as const : 'unconfigured' as const,
+          calendarEventId: undefined,
           managementTokenHash,
           sourceChannel: data.sourceChannel,
           availabilityVerified: data.availabilityVerified,
@@ -1991,6 +1979,28 @@ export function createApp(deps: AppDependencies = {}): {
           const legacyResult = await db.createAppointment(appointmentInput);
           record = legacyResult.record;
           created = legacyResult.created;
+        }
+
+        // Reserve durably before any external calendar mutation; a replay never creates another event.
+        if (created && calendarService.isConfigured()) {
+          const calResult = await calendarService.createConsultationEvent({
+          referenceCode,
+          fullName: data.fullName,
+          email: data.email,
+          companyName: data.companyName,
+          consultationType: data.consultationType,
+          scheduledDate: data.scheduledDate,
+          scheduledTimeSlot: data.scheduledTimeSlot,
+          clientTimezone: data.clientTimezone,
+          location: officeLocation,
+          correlationId: req.correlationId,
+        });
+          record = await db.updateAppointment(record.referenceCode, {
+            status: calResult.synced && data.availabilityVerified ? 'confirmed' : 'pending_review',
+            calendarSyncStatus: calResult.calendarSyncStatus,
+            calendarEventId: calResult.eventId,
+            meetingLink: calResult.synced ? calResult.meetingLink : undefined,
+          });
         }
 
         let emailOutcome: DualRecipientDeliveryOutcome;
@@ -2069,7 +2079,7 @@ export function createApp(deps: AppDependencies = {}): {
               : 'Your consultation request has been successfully registered. The requested schedule remains subject to availability and formal confirmation by our authorized team.',
           appointment: safeAppointment,
           managementToken: created ? managementToken : undefined,
-          calendarSynced: calResult.synced,
+          calendarSynced: record.calendarSyncStatus === 'synced',
           emailDelivery: {
             customerStatus: emailOutcome.customerStatus,
             adminStatus: emailOutcome.adminStatus,
@@ -3339,10 +3349,19 @@ SECURITY BOUNDARIES:
         const sessionId = sanitizePlainText(req.params.sessionId, 100);
         const confirmationToken = sanitizePlainText(req.body?.confirmationToken, 120);
         const clientConfirmed = req.body?.clientConfirmed === true;
-        const idempotencyKey =
+        const suppliedIdempotencyKey =
           sanitizePlainText(req.headers['idempotency-key'], 120) ||
           sanitizePlainText(req.body?.idempotencyKey, 120) ||
           undefined;
+        const idempotencyKey = suppliedIdempotencyKey
+          ? 'fd-v2-' + crypto.createHash('sha256').update(JSON.stringify([
+              sessionId, confirmationToken, suppliedIdempotencyKey,
+              req.body?.scheduleConsultation === true,
+              req.body?.scheduledDate ?? null, req.body?.scheduledTimeSlot ?? null,
+              req.body?.clientTimezone ?? null, req.body?.consultationType ?? null,
+              req.body?.executivePathway ?? null,
+            ])).digest('hex')
+          : undefined;
 
         if (!sessionId || !confirmationToken || !clientConfirmed) {
           res.status(400).json({
@@ -3357,7 +3376,7 @@ SECURITY BOUNDARIES:
         // Check idempotent replay BEFORE failing on already-consumed confirmation token
         if (idempotencyKey) {
           const existingInquiry = await frontDeskStore.findInquiryByIdempotencyKeyDurable(idempotencyKey);
-          if (existingInquiry) {
+          if (existingInquiry && existingInquiry.sessionId === sessionId) {
             res.status(200).json({
               success: true,
               deduplicated: true,
@@ -3423,10 +3442,11 @@ SECURITY BOUNDARIES:
           | undefined;
 
         if (scheduleConsultation) {
-          if (
-            !/^\d{4}-\d{2}-\d{2}$/.test(scheduledDate) ||
-            !(ALLOWED_APPOINTMENT_SLOTS as readonly string[]).includes(scheduledTimeSlot)
-          ) {
+          const bookingDate = new Date(`${scheduledDate}T00:00:00Z`);
+          const bookingUtc = computeEquivalentUtcSlot(scheduledDate, scheduledTimeSlot, rawTimezone);
+          if (!bookingUtc || Date.parse(bookingUtc.startUtcIso) <= Date.now() ||
+              bookingDate.getUTCDay() === 0 || bookingDate.getUTCDay() === 6 ||
+              !(ALLOWED_APPOINTMENT_SLOTS as readonly string[]).includes(scheduledTimeSlot)) {
             res.status(400).json({
               success: false,
               error: 'Valid scheduledDate (YYYY-MM-DD) and allowed scheduledTimeSlot are required when booking a consultation.',
