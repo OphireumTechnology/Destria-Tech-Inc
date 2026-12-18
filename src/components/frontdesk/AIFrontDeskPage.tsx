@@ -170,7 +170,7 @@ function buildMasterplanMarkdown(dossier: FrontDeskDossierView): string {
 }
 
 export const AIFrontDeskPage: React.FC = () => {
-  const [sessionId] = useState<string>(
+  const [sessionId, setSessionId] = useState<string>(
     () => `dti-fd-web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
   );
   const [messages, setMessages] = useState<FrontDeskMessage[]>([
@@ -297,13 +297,10 @@ export const AIFrontDeskPage: React.FC = () => {
   // Initialize canonical unified Front Desk session, load dossier, departments & business hours
   useEffect(() => {
     let active = true;
-    aiVoiceService.setSessionIdentity(sessionId);
-
     fetch(apiUrl('/api/frontdesk/sessions'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        sessionId,
         channel: 'chat',
         language: voiceLanguage,
         departmentCode: selectedDepartment,
@@ -313,7 +310,9 @@ export const AIFrontDeskPage: React.FC = () => {
       .then((data) => {
         if (!active) return;
         if (data.success && typeof data.sessionToken === 'string') {
+          setSessionId(data.sessionId);
           setUnifiedSessionToken(data.sessionToken);
+          if (data.frontDeskDossier) setDossier(data.frontDeskDossier);
           aiVoiceService.setSessionIdentity(data.sessionId || sessionId, data.sessionToken);
         }
         if (data.businessHours) {
@@ -335,25 +334,15 @@ export const AIFrontDeskPage: React.FC = () => {
       })
       .catch(() => {});
 
-    fetch(apiUrl(`/api/frontdesk/session/${encodeURIComponent(sessionId)}`))
-      .then((r) => r.json())
-      .then((data) => {
-        if (!active) return;
-        if (data.success && data.dossier) {
-          setDossier(data.dossier);
-        }
-      })
-      .catch(() => {});
-
     return () => {
       active = false;
     };
-  }, [sessionId]);
+  }, []);
 
   // Load available consultation slots when date changes
   useEffect(() => {
     if (!scheduleConsultation || !consultDate) return;
-    fetch(apiUrl(`/api/appointments/availability?date=${encodeURIComponent(consultDate)}`))
+    fetch(apiUrl(`/api/appointments/availability?date=${encodeURIComponent(consultDate)}&timezone=${encodeURIComponent(clientTimezone)}`))
       .then((r) => r.json())
       .then((data) => {
         const slots = Array.isArray(data.availableSlots) ? data.availableSlots : [];
@@ -365,7 +354,7 @@ export const AIFrontDeskPage: React.FC = () => {
       .catch(() => {
         setAvailableSlots([]);
       });
-  }, [scheduleConsultation, consultDate, selectedSlot]);
+  }, [scheduleConsultation, consultDate, selectedSlot, clientTimezone]);
 
   // Wire voice service callbacks
   useEffect(() => {
@@ -412,7 +401,7 @@ export const AIFrontDeskPage: React.FC = () => {
           },
         ]);
         // Refresh dossier after voice turn
-        fetch(apiUrl(`/api/frontdesk/session/${encodeURIComponent(sessionId)}`))
+        fetch(apiUrl(`/api/frontdesk/session/${encodeURIComponent(sessionId)}`), { headers: { 'X-FrontDesk-Session-Token': unifiedSessionToken || '' } })
           .then((r) => r.json())
           .then((d) => {
             if (d.success && d.dossier) {
@@ -435,11 +424,11 @@ export const AIFrontDeskPage: React.FC = () => {
     return () => {
       aiVoiceService.stopSession();
     };
-  }, [sessionId, syncDraftFromDossier]);
+  }, [sessionId, unifiedSessionToken, syncDraftFromDossier]);
 
   const sendMessage = async (rawText?: string) => {
     const text = (rawText ?? inputText).trim();
-    if (!text || isSending) return;
+    if (!text || isSending || !unifiedSessionToken) return;
     setInputText('');
     setIsSending(true);
 
@@ -504,7 +493,7 @@ export const AIFrontDeskPage: React.FC = () => {
         setDossier(data.frontDeskDossier);
         syncDraftFromDossier(data.frontDeskDossier);
       } else if (useUnified) {
-        fetch(apiUrl(`/api/frontdesk/session/${encodeURIComponent(sessionId)}`))
+        fetch(apiUrl(`/api/frontdesk/session/${encodeURIComponent(sessionId)}`), { headers: { 'X-FrontDesk-Session-Token': unifiedSessionToken || '' } })
           .then((r) => r.json())
           .then((d) => {
             if (d.success && d.dossier) {
@@ -568,7 +557,7 @@ export const AIFrontDeskPage: React.FC = () => {
     try {
       const res = await fetch(apiUrl(`/api/frontdesk/session/${encodeURIComponent(sessionId)}`), {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-FrontDesk-Session-Token': unifiedSessionToken || '' },
         body: JSON.stringify({
           clientProfile: {
             fullName: profileDraft.fullName,
@@ -604,7 +593,7 @@ export const AIFrontDeskPage: React.FC = () => {
       // Save any pending form edits first
       await fetch(apiUrl(`/api/frontdesk/session/${encodeURIComponent(sessionId)}`), {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-FrontDesk-Session-Token': unifiedSessionToken || '' },
         body: JSON.stringify({
           clientProfile: {
             fullName: profileDraft.fullName,
@@ -625,6 +614,7 @@ export const AIFrontDeskPage: React.FC = () => {
       });
       const res = await fetch(apiUrl(`/api/frontdesk/session/${encodeURIComponent(sessionId)}/masterplan`), {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-FrontDesk-Session-Token': unifiedSessionToken || '' },
       });
       const data = await res.json();
       if (data.success && data.dossier) {
@@ -643,7 +633,7 @@ export const AIFrontDeskPage: React.FC = () => {
     try {
       const res = await fetch(apiUrl(`/api/frontdesk/session/${encodeURIComponent(sessionId)}/prepare-submission`), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-FrontDesk-Session-Token': unifiedSessionToken || '' },
         body: JSON.stringify({
           patch: {
             clientProfile: {
@@ -683,7 +673,7 @@ export const AIFrontDeskPage: React.FC = () => {
     try {
       const res = await fetch(apiUrl(`/api/frontdesk/session/${encodeURIComponent(sessionId)}/authorize-submission`), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-FrontDesk-Session-Token': unifiedSessionToken || '' },
         body: JSON.stringify({
           confirmationToken,
           clientConfirmed: true,
@@ -750,7 +740,7 @@ export const AIFrontDeskPage: React.FC = () => {
 
       const res = await fetch(apiUrl(`/api/frontdesk/session/${encodeURIComponent(sessionId)}/escalate`), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-FrontDesk-Session-Token': unifiedSessionToken || '' },
         body: JSON.stringify({
           clientName: profileDraft.fullName,
           clientEmail: profileDraft.email,

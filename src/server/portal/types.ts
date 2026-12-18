@@ -619,6 +619,8 @@ export interface ApprovedProposalRecord {
 export interface PortalRepository {
   readonly mode: 'supabase' | 'local_dev' | 'unconfigured';
   // Auth & Users
+  consumeRateLimit?(key: string, windowSeconds: number, maxHits: number): Promise<boolean>;
+  issueRegistrationInvitation?(email: string, issuedBy: string): Promise<{ token: string; expiresAt: string }>;
   findUserByEmail(email: string): Promise<PortalUserRecord | null>;
   findUserById(userId: string): Promise<PortalUserRecord | null>;
   createUser(input: {
@@ -630,6 +632,7 @@ export interface PortalRepository {
     phone?: string;
     verificationTokenHash: string;
     verificationTokenExpiresAt?: string;
+    invitationTokenHash?: string;
   }): Promise<{ user: PortalUserRecord; profile: PortalProfileRecord }>;
   verifyEmailByTokenHash(tokenHash: string): Promise<PortalUserRecord | null>;
   setVerificationToken(userId: string, tokenHash: string, expiresAt?: string): Promise<void>;
@@ -697,7 +700,7 @@ export interface PortalRepository {
 
   // Orders, Payments, Invoices
   findOrderByIdempotencyKey(userId: string, key: string): Promise<OrderRecord | null>;
-  createOrder(input: Omit<OrderRecord, 'id' | 'orderNumber' | 'createdAt' | 'updatedAt'>): Promise<{ order: OrderRecord; invoice: InvoiceRecord; payment: PaymentRecord }>;
+  createOrder(input: Omit<OrderRecord, 'id' | 'orderNumber' | 'createdAt' | 'updatedAt'> & {approvedProposalId?:string}): Promise<{ order: OrderRecord; invoice: InvoiceRecord; payment: PaymentRecord; created?:boolean }>;
   listOrders(userId: string): Promise<OrderRecord[]>;
   getOrderById(userId: string, orderId: string): Promise<OrderRecord | null>;
   getOrderByIdInternal(orderId: string): Promise<OrderRecord | null>;
@@ -714,6 +717,10 @@ export interface PortalRepository {
       failureReason?: string;
     }
   ): Promise<PaymentRecord | null>;
+  reserveAuthorizedRefund?(input: {
+    paymentId:string; orderId:string; provider:PaymentProviderId; amountMinor:number; currency:PortalCurrency;
+    reason:string; idempotencyKey:string; requestedBy:string; approvedBy?:string;
+  }): Promise<{refund:PaymentRefundRecord; created:boolean}>;
   recordAuthorizedRefund?(input: {
     paymentId: string;
     orderId: string;
@@ -785,6 +792,7 @@ export interface PortalRepository {
   saveAttachment(record: Omit<ProjectAttachmentRecord, 'id' | 'uploadedAt'>, buffer: Buffer): Promise<ProjectAttachmentRecord>;
   listAttachments(userId: string, projectId?: string): Promise<ProjectAttachmentRecord[]>;
   getAttachmentById(userId: string, fileId: string): Promise<{ record: ProjectAttachmentRecord; buffer: Buffer } | null>;
+  rescanAttachment?(fileId:string):Promise<ProjectAttachmentRecord|null>;
   updateAttachmentScanStatus?(
     fileId: string,
     scanStatus: FileScanStatus,

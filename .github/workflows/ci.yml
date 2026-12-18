@@ -27,7 +27,7 @@ jobs:
           node-version: '22'
 
       - name: Install dependencies
-        run: if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+        run: npm ci --no-audit --no-fund
 
       - name: Verify clean URL routing architecture (source regression gate)
         run: npm run verify:routing
@@ -63,7 +63,7 @@ jobs:
           fi
           echo "PASS: Zero forbidden secrets, sensitive artifacts, localhost API URLs, legacy domains, or internal emails in dist/."
 
-      - name: Verify SQL migration hygiene (additive, idempotent, RLS enabled, 001-009)
+      - name: Verify SQL migration hygiene (additive, idempotent, RLS enabled, 001-011)
         run: |
           for f in supabase/migrations/*.sql; do
             echo "Checking $f"
@@ -79,7 +79,9 @@ jobs:
           grep -q "dti_set_updated_at_timestamp" supabase/migrations/008_ai_frontdesk_durability_hardening.sql
           grep -q "admin_revoked_sessions" supabase/migrations/009_operational_hardening_and_durable_governance.sql
           grep -q "purge_expired_admin_revoked_sessions" supabase/migrations/009_operational_hardening_and_durable_governance.sql
-          echo "PASS: SQL migrations 001-009 present and verified."
+          grep -q "claim_frontdesk_human_agent" supabase/migrations/010_frontdesk_unified_receptionist_and_agents.sql
+          grep -q "REVOKE ALL ON FUNCTION public.claim_retryable_notifications" supabase/migrations/011_recovery_rpc_security.sql
+          echo "PASS: SQL migration source inventory 001-011 present (not a database execution test)."
 
       - name: Run unit test suite
         run: npm run test:unit
@@ -90,5 +92,82 @@ jobs:
       - name: Run security regression test suite
         run: npm run test:security
 
+      - name: Run full regression suite (including unified session ownership)
+        run: npm test
+
       - name: Verify production server bundle compilation
         run: npm run build:server
+
+
+  python-inference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Compile inference source and run CPU-safe unit tests
+        run: |
+          python -m compileall -q services/ai-inference/app
+          python -m unittest discover -s services/ai-inference/tests -p 'test_*.py' -v
+
+  portal-postgres-acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: local-ci-fixture-only
+          POSTGRES_DB: dti_acceptance
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d dti_acceptance"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Apply source migrations on disposable database and test atomic registration
+        env:
+          PGHOST: 127.0.0.1
+          PGUSER: postgres
+          PGPASSWORD: local-ci-fixture-only
+          PGDATABASE: dti_acceptance
+        run: |
+          set -euo pipefail
+          psql -v ON_ERROR_STOP=1 -f tests/postgres/bootstrap.sql
+          psql -v ON_ERROR_STOP=1 -f supabase/schema.sql
+          for migration in supabase/migrations/*.sql; do
+            psql -v ON_ERROR_STOP=1 -f "$migration"
+          done
+          psql -v ON_ERROR_STOP=1 -f tests/postgres/registration-acceptance.sql
+          psql -v ON_ERROR_STOP=1 -f tests/postgres/operational-acceptance.sql
+          # Restore only to a fresh disposable CI database; never use a remote URL.
+          psql -v ON_ERROR_STOP=1 -c "CREATE TABLE public.dti_ci_restore_probe (marker text PRIMARY KEY); INSERT INTO public.dti_ci_restore_probe VALUES ('synthetic-recovery-fixture');"
+          # Use the client tools from the same PostgreSQL 16 service image.
+          docker exec "${{ job.services.postgres.id }}" pg_dump -U postgres -d dti_acceptance -Fc > /tmp/dti-ci-backup.dump
+          createdb dti_restore_acceptance
+          docker exec -i "${{ job.services.postgres.id }}" pg_restore -U postgres --exit-on-error --dbname=dti_restore_acceptance < /tmp/dti-ci-backup.dump
+          test "$(psql -d dti_restore_acceptance -Atc 'SELECT marker FROM public.dti_ci_restore_probe')" = synthetic-recovery-fixture
+          psql -d dti_restore_acceptance -v ON_ERROR_STOP=1 -f tests/postgres/registration-acceptance.sql
+          psql -d dti_restore_acceptance -v ON_ERROR_STOP=1 -f tests/postgres/operational-acceptance.sql
+
+  browser-portal-acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - name: Authenticated client and admin Chromium acceptance with synthetic accounts
+        env:
+          CHROME_BIN: /usr/bin/google-chrome
+          NODE_ENV: test
+        run: |
+          test -x "$CHROME_BIN"
+          node --import ./tests/helpers/network-guard.mjs --import tsx tests/browser/portal-smoke.ts

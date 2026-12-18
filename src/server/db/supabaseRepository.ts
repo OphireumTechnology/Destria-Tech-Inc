@@ -1,3 +1,4 @@
+import { AVAILABLE_SLOTS } from '../../services/supabaseService';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import {
   AdminUserRecord,
@@ -341,7 +342,7 @@ export class SupabaseDatabaseRepository implements DatabaseRepository {
       .single();
 
     if (error) {
-      if (error.code === '23505' && input.idempotencyKey) {
+      if (['23505', '23P01'].includes(error.code) && input.idempotencyKey) {
         const raced = await this.findSolutionRequestByIdempotencyKey(input.idempotencyKey);
         if (raced) return { record: raced, created: false };
       }
@@ -383,8 +384,8 @@ export class SupabaseDatabaseRepository implements DatabaseRepository {
         rpcError.code === '42883' ||
         /function.*register_solution_request_with_outbox/i.test(rpcError.message || ''));
 
-    if (rpcError && !isMissingRpc) {
-      throw new DatabaseUnavailableError(`Transactional solution request persistence failed: ${rpcError.message}`);
+    if (!isMissingRpc || process.env.NODE_ENV === 'production') {
+      throw new DatabaseUnavailableError(`Transactional solution request persistence failed: ${rpcError?.message || 'Invalid transactional RPC response'}`);
     }
 
     const { record, created } = await this.createSolutionRequest(input);
@@ -445,18 +446,12 @@ export class SupabaseDatabaseRepository implements DatabaseRepository {
     };
   }
 
-  async getBookedSlotsForDate(scheduledDate: string): Promise<string[]> {
-    const db = this.getClient();
-    const { data, error } = await db
-      .from('consultation_appointments')
-      .select('scheduled_time_slot')
-      .eq('scheduled_date', scheduledDate)
-      .in('status', ['pending_review', 'confirmed']);
-
-    if (error) {
-      throw new DatabaseUnavailableError(`Failed to inspect booked appointment slots: ${error.message}`);
-    }
-    return (data || []).map((r: any) => String(r.scheduled_time_slot));
+  async getBookedSlotsForDate(scheduledDate: string, timezone = 'America/Denver', excludeReference?: string): Promise<string[]> {
+    const { data, error } = await this.getClient().rpc('dti_booked_slots', {
+      p_date: scheduledDate, p_timezone: timezone, p_slots: AVAILABLE_SLOTS, p_exclude_reference: excludeReference || null,
+    });
+    if (error) throw new DatabaseUnavailableError('Failed to inspect normalized appointment availability.');
+    return Array.isArray(data) ? data.map(String) : [];
   }
 
   async createAppointment(input: CreateAppointmentInput): Promise<{
@@ -486,7 +481,7 @@ export class SupabaseDatabaseRepository implements DatabaseRepository {
       .single();
 
     if (error) {
-      if (error.code === '23505') {
+      if (['23505', '23P01'].includes(error.code)) {
         // ERR-012: Distinguish concurrent idempotency_key collision from genuine slot conflict
         if (input.idempotencyKey) {
           const { data: raced } = await db
@@ -532,7 +527,7 @@ export class SupabaseDatabaseRepository implements DatabaseRepository {
       return { record, created, outboxRecords };
     }
 
-    if (rpcError?.code === '23505') {
+    if (rpcError && ['23505','23P01'].includes(rpcError.code)) {
       throw new ConflictError(
         `The slot ${input.scheduledTimeSlot} on ${input.scheduledDate} has just been reserved. Please select another slot.`
       );
@@ -544,8 +539,8 @@ export class SupabaseDatabaseRepository implements DatabaseRepository {
         rpcError.code === '42883' ||
         /function.*register_appointment_with_outbox/i.test(rpcError.message || ''));
 
-    if (rpcError && !isMissingRpc) {
-      throw new DatabaseUnavailableError(`Transactional appointment persistence failed: ${rpcError.message}`);
+    if (!isMissingRpc || process.env.NODE_ENV === 'production') {
+      throw new DatabaseUnavailableError(`Transactional appointment persistence failed: ${rpcError?.message || 'Invalid transactional RPC response'}`);
     }
 
     const { record, created } = await this.createAppointment(input);
@@ -584,7 +579,7 @@ export class SupabaseDatabaseRepository implements DatabaseRepository {
     patch: Partial<
       Pick<
         AppointmentRecord,
-        'scheduledDate' | 'scheduledTimeSlot' | 'status' | 'meetingLink' | 'calendarSyncStatus' | 'calendarEventId' | 'notes'
+        'scheduledDate' | 'scheduledTimeSlot' | 'utcScheduledAt' | 'status' | 'meetingLink' | 'calendarSyncStatus' | 'calendarEventId' | 'notes'
       >
     >
   ): Promise<AppointmentRecord> {
@@ -608,7 +603,7 @@ export class SupabaseDatabaseRepository implements DatabaseRepository {
       .maybeSingle();
 
     if (error) {
-      if (error.code === '23505') {
+      if (['23505', '23P01'].includes(error.code)) {
         throw new ConflictError('Requested replacement slot is already booked.');
       }
       throw new DatabaseUnavailableError(`Failed to update appointment: ${error.message}`);
@@ -652,7 +647,7 @@ export class SupabaseDatabaseRepository implements DatabaseRepository {
       .single();
 
     if (error) {
-      if (error.code === '23505') {
+      if (['23505', '23P01'].includes(error.code)) {
         const { data: raced, error: selectErr } = await db
           .from('notification_records')
           .select('*')
@@ -910,7 +905,7 @@ export class SupabaseDatabaseRepository implements DatabaseRepository {
       .single();
 
     if (error) {
-      if (error.code === '23505') {
+      if (['23505', '23P01'].includes(error.code)) {
         const { data: existing } = await db
           .from('notification_webhook_events')
           .select('*')

@@ -1,3 +1,5 @@
+import { scanPortalUpload } from './malwareScanner';
+import { protectAsyncRoutes } from '../utils/asyncRoutes';
 import crypto from 'crypto';
 import express, { NextFunction, Request, Response, Router } from 'express';
 import {
@@ -298,7 +300,7 @@ export function createPortalRouter(options: {
   emailService?: TransactionalEmailService;
   frontDeskStore?: FrontDeskStore;
 }): Router {
-  const router = Router();
+  const router = protectAsyncRoutes(Router());
   const repo = options.repo;
   const emailService = options.emailService;
   const frontDeskStore = options.frontDeskStore;
@@ -333,9 +335,22 @@ export function createPortalRouter(options: {
   }
   const signingSecret = configuredSigningSecret || crypto.randomBytes(32).toString('hex');
 
-  const isDevHelperEnabled = !isProd;
+  const isDevHelperEnabled = !isProd && repo.mode === 'local_dev';
+  const invitationRequired = isProd || repo.mode === 'supabase';
   const authLimiter = new BoundedRateLimiter(15 * 60 * 1000, 30);
   const writeLimiter = new BoundedRateLimiter(15 * 60 * 1000, 120);
+  async function allowAuth(key: string) {
+    if (repo.consumeRateLimit) return repo.consumeRateLimit('auth:' + key, 900, 30);
+    if (isProd || repo.mode === 'supabase') return false;
+    return authLimiter.allow(key);
+  }
+  async function allowWrite(key: string) {
+    if (repo.consumeRateLimit) return repo.consumeRateLimit('write:'+key,900,120);
+    if (isProd || repo.mode === 'supabase') return false;
+    return writeLimiter.allow(key);
+  }
+  const dummyPasswordHash = hashPassword(crypto.randomBytes(32).toString('hex'));
+
 
   function signDownloadUrlToken(fileId: string, userId: string, expUnix: number): string {
     return crypto
@@ -526,7 +541,7 @@ export function createPortalRouter(options: {
 
   router.post('/auth/register', async (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
-    if (!authLimiter.allow(`reg:${ip}`)) {
+    if (!await allowAuth(`reg:${ip}`)) {
       res.status(429).json({ success: false, error: 'Too many registration attempts. Please try again shortly.' });
       return;
     }
@@ -551,15 +566,20 @@ export function createPortalRouter(options: {
       return;
     }
 
-    const existing = await repo.findUserByEmail(email);
-    if (existing) {
-      res.status(409).json({ success: false, error: 'An account with this email address already exists.' });
+    const invitationToken = sanitizeText(req.body?.invitationToken, 128);
+    const refuseRegistration = () => res.status(403).json({ success: false, error: 'Registration is unavailable. Please request a valid invitation or contact support.' });
+    if (invitationRequired && (!/^[a-f0-9]{64}$/.test(invitationToken) || !repo.issueRegistrationInvitation)) {
+      refuseRegistration();
+      return;
+    }
+    if (!invitationRequired && await repo.findUserByEmail(email)) {
+      res.status(409).json({ success: false, error: 'Registration is unavailable. Please contact support.' });
       return;
     }
 
     const verificationToken = crypto.randomBytes(24).toString('hex');
     const verificationExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-    const { user, profile } = await repo.createUser({
+    const account = await repo.createUser({
       email,
       passwordHash: hashPassword(password),
       firstName,
@@ -568,7 +588,13 @@ export function createPortalRouter(options: {
       phone,
       verificationTokenHash: sha256Hex(verificationToken),
       verificationTokenExpiresAt: verificationExpiresAt,
+      invitationTokenHash: invitationToken ? sha256Hex(invitationToken) : undefined,
+    }).catch((error: unknown) => {
+      if ((error as {code?: string})?.code === 'PORTAL_REGISTRATION_UNAVAILABLE') return null;
+      throw error;
     });
+    if (!account) { refuseRegistration(); return; }
+    const { user, profile } = account;
 
     const rawSessionToken = crypto.randomBytes(32).toString('hex');
     await repo.createSession({
@@ -617,25 +643,27 @@ export function createPortalRouter(options: {
 
   router.post('/auth/login', async (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
-    if (!authLimiter.allow(`login:${ip}`)) {
+    if (!await allowAuth(`login:${ip}`)) {
       res.status(429).json({ success: false, error: 'Too many login attempts. Please wait before trying again.' });
       return;
     }
 
     const email = sanitizeText(req.body?.email, 254).toLowerCase();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    if (!isValidEmail(email) || !password) {
+    if (!isValidEmail(email) || !password || password.length > 128) {
       res.status(400).json({ success: false, error: 'Email and password are required.' });
       return;
     }
 
+    if (!await allowAuth('login-account:'+email)) { res.status(429).json({ success:false,error:'Too many login attempts.' }); return; }
     const user = await repo.findUserByEmail(email);
-    if (!user || !verifyPassword(password, user.passwordHash)) {
+    const passwordValid = verifyPassword(password, user?.passwordHash || dummyPasswordHash);
+    if (!user || !passwordValid) {
       res.status(401).json({ success: false, error: 'Invalid email address or password.' });
       return;
     }
     if (user.accountStatus === 'closed') {
-      res.status(403).json({ success: false, error: 'This account has been closed.' });
+      res.status(401).json({ success: false, error: 'Invalid email address or password.' });
       return;
     }
 
@@ -664,6 +692,7 @@ export function createPortalRouter(options: {
   });
 
   router.post('/auth/verify-email', async (req: Request, res: Response) => {
+    if (!await allowAuth('verify:'+ (req.ip || 'unknown'))) { res.status(429).json({success:false,error:'Too many verification attempts.'}); return; }
     const token = sanitizeText(req.body?.token, 200);
     if (!token) {
       res.status(400).json({ success: false, error: 'Verification token is required.' });
@@ -713,7 +742,7 @@ export function createPortalRouter(options: {
 
   router.post('/auth/forgot-password', async (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
-    if (!authLimiter.allow(`forgot:${ip}`)) {
+    if (!await allowAuth(`forgot:${ip}`)) {
       res.status(429).json({ success: false, error: 'Too many recovery requests. Please try again later.' });
       return;
     }
@@ -721,6 +750,9 @@ export function createPortalRouter(options: {
     if (!isValidEmail(email)) {
       res.status(400).json({ success: false, error: 'Enter a valid email address.' });
       return;
+    }
+    if (!await allowAuth('recovery-account:'+email)) {
+      res.status(200).json({ success:true,deliveryState:'request_accepted',message:'If an account matches that email, password recovery instructions have been issued.' }); return;
     }
     const user = await repo.findUserByEmail(email);
     let devResetToken: string | undefined;
@@ -755,13 +787,14 @@ export function createPortalRouter(options: {
     // Uniform anti-enumeration response regardless of whether account exists
     res.status(200).json({
       success: true,
-      deliveryState: isProd ? 'request_accepted' : deliveryStatus,
+      deliveryState: isDevHelperEnabled ? deliveryStatus : 'request_accepted',
       message: 'If an account matches that email, password recovery instructions have been issued.',
       ...(isDevHelperEnabled && devResetToken ? { devResetToken } : {}),
     });
   });
 
   router.post('/auth/reset-password', async (req: Request, res: Response) => {
+    if (!await allowAuth('reset:'+ (req.ip || 'unknown'))) { res.status(429).json({success:false,error:'Too many recovery attempts.'}); return; }
     const token = sanitizeText(req.body?.token, 200);
     const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
     if (!token || newPassword.length < 8 || newPassword.length > 128) {
@@ -850,6 +883,7 @@ export function createPortalRouter(options: {
       return;
     }
 
+    if (repo.mode === 'supabase' && typeof (req as any).rawBody !== 'string') { res.status(400).json({success:false,error:'Raw webhook body required.'}); return; }
     const rawBody = typeof (req as any).rawBody === 'string' ? (req as any).rawBody : JSON.stringify(req.body || {});
     const verified = adapter.verifyWebhook(req.headers, rawBody, (req.body || {}) as Record<string, unknown>);
     if (!verified.verified || !verified.providerEventId || !verified.orderId || !verified.amountMinor || !verified.currency || !verified.status) {
@@ -857,6 +891,7 @@ export function createPortalRouter(options: {
       return;
     }
 
+    if (repo.mode === 'supabase' && !verified.providerTransactionId) {res.status(422).json({success:false,error:'Provider transaction reference required.'}); return;}
     try {
       const outcome = await repo.recordWebhookAndConfirmPayment({
         provider,
@@ -907,7 +942,7 @@ export function createPortalRouter(options: {
       return;
     }
 
-    const enforceStrictQuarantine = isProd || process.env.ENFORCE_MALWARE_QUARANTINE === 'true';
+    const enforceStrictQuarantine = isProd || repo.mode === 'supabase' || process.env.ENFORCE_MALWARE_QUARANTINE === 'true';
     const scanStatus = found.record.scanStatus || 'quarantined_unscanned';
     if (scanStatus === 'flagged' || (enforceStrictQuarantine && scanStatus !== 'clean')) {
       res.status(403).json({
@@ -935,6 +970,19 @@ export function createPortalRouter(options: {
   // =========================================================================
 
   router.use(requirePortalClient);
+  router.use(async (req: PortalAuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (!['GET','HEAD','OPTIONS'].includes(req.method) && !await allowWrite('protected:'+req.portalUser!.id)) {
+      res.status(429).json({success:false,error:'Too many account operations.'}); return;
+    }
+    next();
+  });
+  router.use((req: PortalAuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (isProd && !req.portalUser?.emailVerified) {
+      res.status(403).json({ success: false, code: 'EMAIL_VERIFICATION_REQUIRED', error: 'Verify your email before accessing protected business operations.' });
+      return;
+    }
+    next();
+  });
 
   // Dashboard Overview
   router.get('/dashboard', async (req: PortalAuthenticatedRequest, res: Response) => {
@@ -1241,7 +1289,7 @@ export function createPortalRouter(options: {
   // Public unapproved catalog checkout is strictly disabled (requires server-verified ApprovedProposal).
   router.post('/checkout', async (req: PortalAuthenticatedRequest, res: Response) => {
     const userId = req.portalUser!.id;
-    if (!writeLimiter.allow(`checkout:${userId}`)) {
+    if (!await allowWrite(`checkout:${userId}`)) {
       res.status(429).json({ success: false, error: 'Too many settlement requests. Please wait briefly.' });
       return;
     }
@@ -1250,6 +1298,7 @@ export function createPortalRouter(options: {
       sanitizeText(req.headers['idempotency-key'], 120) ||
       sanitizeText(req.body?.idempotencyKey, 120) ||
       undefined;
+    if (repo.mode === 'supabase' && !idempotencyKey) { res.status(400).json({success:false,error:'Stable idempotency key required for settlement.'}); return; }
     if (idempotencyKey) {
       const existing = await repo.findOrderByIdempotencyKey(userId, idempotencyKey);
       if (existing) {
@@ -1338,7 +1387,8 @@ export function createPortalRouter(options: {
 
     // ALWAYS compute settlement totals strictly from the server-stored Approved Proposal — NEVER trust browser amounts!
     const ts = new Date().toISOString();
-    const { order, invoice, payment } = await repo.createOrder({
+    const { order, invoice, payment, created } = await repo.createOrder({
+      approvedProposalId: proposal.id,
       userId,
       currency: proposal.currency,
       fxRateSnapshot: proposal.fxRateSnapshot,
@@ -1377,7 +1427,8 @@ export function createPortalRouter(options: {
       ],
     });
 
-    await repo.markProposalAccepted(userId, proposal.id, order.id);
+    if (created === false) { res.status(200).json({success:true,deduplicated:true,order,invoice,payment}); return; }
+    if (repo.mode !== 'supabase') await repo.markProposalAccepted(userId, proposal.id, order.id);
 
     const adapter = paymentRegistry.getAdapter(paymentProvider)!;
     const canonicalOrderUrl = buildCanonicalPublicUrl(buildOrderDetailRoute(order.id));
@@ -1697,7 +1748,7 @@ export function createPortalRouter(options: {
 
   router.post('/files/upload', express.json({ limit: '22mb' }), async (req: PortalAuthenticatedRequest, res: Response) => {
     const userId = req.portalUser!.id;
-    if (!writeLimiter.allow(`upload:${userId}`)) {
+    if (!await allowWrite(`upload:${userId}`)) {
       res.status(429).json({ success: false, error: 'Upload rate limit reached. Please wait briefly.' });
       return;
     }
@@ -1765,6 +1816,7 @@ export function createPortalRouter(options: {
     }
 
     const contentSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+    const scanVerdict = await scanPortalUpload(buffer);
     const existingFiles = await repo.listAttachments(userId, projectId);
     const priorVersions = existingFiles.filter((f) => f.fileName.toLowerCase() === baseName.toLowerCase()).length;
     const storedFileName = `${userId}_${crypto.randomUUID()}.${ext}`;
@@ -1781,9 +1833,8 @@ export function createPortalRouter(options: {
         category,
         version: priorVersions + 1,
         uploadedByRole: 'client',
-        scanStatus: 'quarantined_unscanned',
-        quarantineReason:
-          'Automated antivirus/malware scanner is not integrated in this runtime; file signature verified and stored in private isolated vault.',
+        scanStatus: scanVerdict.status,
+        quarantineReason: scanVerdict.reason,
         contentSha256,
       },
       buffer
@@ -1807,7 +1858,7 @@ export function createPortalRouter(options: {
       res.status(404).json({ success: false, error: 'File not found or access denied.' });
       return;
     }
-    const enforceStrictQuarantine = isProd || process.env.ENFORCE_MALWARE_QUARANTINE === 'true';
+    const enforceStrictQuarantine = isProd || repo.mode === 'supabase' || process.env.ENFORCE_MALWARE_QUARANTINE === 'true';
     const scanStatus = found.record.scanStatus || 'quarantined_unscanned';
     if (scanStatus === 'flagged' || (enforceStrictQuarantine && scanStatus !== 'clean')) {
       res.status(403).json({
@@ -2079,7 +2130,8 @@ export function createPortalRouter(options: {
     }
     const taken = await repo.findUserByEmail(newEmail);
     if (taken && taken.id !== user.id) {
-      res.status(409).json({ success: false, error: 'That email address is already registered.' });
+      if (isDevHelperEnabled) res.status(409).json({ success: false, error: 'That email address is already registered.' });
+      else res.status(200).json({ success:true, message:'If the address is eligible, verification instructions have been issued.' });
       return;
     }
     const token = crypto.randomBytes(24).toString('hex');
@@ -2096,11 +2148,8 @@ export function createPortalRouter(options: {
       : { deliveryStatus: 'unconfigured' as const, provider: 'resend' };
     res.status(200).json({
       success: true,
-      emailDelivery: emailDispatch,
-      message:
-        emailDispatch.deliveryStatus === 'provider_accepted'
-          ? 'Verification email accepted for delivery to confirm your new email address.'
-          : 'Verification code issued to confirm your new email address.',
+      ...(isDevHelperEnabled ? { emailDelivery: emailDispatch } : {}),
+      message: 'If the address is eligible, verification instructions have been issued.',
       ...(isDevHelperEnabled ? { devEmailChangeToken: token } : {}),
     });
   });
