@@ -9,7 +9,9 @@
 
 [**Corporate Website**](https://destriatech.com/) · [**Explore Portfolio**](https://destriatech.com/portfolio) · [**Corporate Profile**](https://destriatech.com/corporate-profile) · [**AI Front Desk**](https://destriatech.com/ai-frontdesk) · [**Engineering Documentation**](./docs/PORTFOLIO_AND_ARCHITECTURE.md)
 
-<img src="./docs/assets/destria-enterprise-banner.svg" alt="Destria Network enterprise technology landscape" width="100%" />
+<img src="./docs/assets/destria-intelligence-motion.gif" alt="Animated Destria Network intelligence core with rotating orbital paths and flowing data signals" width="100%" />
+
+[View static enterprise banner](./docs/assets/destria-enterprise-banner.svg)
 
 <sub>Source-backed technology portfolio • Documentation refresh: December 2026</sub>
 
@@ -112,7 +114,7 @@ npm run verify:routing
 
 ## Visual identity & motion
 
-The corporate digital experience uses **midnight navy, graphite, electric cyan, and metallic gold** with animated network imagery and purposeful micro-interactions. The website already includes canvas-based blockchain/network motion and animated technology components. GitHub README pages do **not run JavaScript or CSS animations**; the animated banner below is a standalone SVG with native animation and a reduced-motion fallback.
+The corporate digital experience uses **midnight navy, graphite, electric cyan, and metallic gold** with animated network imagery and purposeful micro-interactions. The website already includes canvas-based blockchain/network motion and animated technology components. The hero above is a self-contained **60-frame animated GIF** with a six-second looping network visualization. It requires no scripts, external image service, or live data. A [static banner](./docs/assets/destria-enterprise-banner.svg) is available for viewers who prefer reduced motion. The supplementary SVG below illustrates network connectivity.
 
 <img src="./docs/assets/destria-motion-network.svg" alt="Subtle animated Destria Network node connectivity" width="100%" />
 
