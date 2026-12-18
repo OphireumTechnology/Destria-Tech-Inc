@@ -1167,6 +1167,10 @@ export class SupabasePortalRepository extends LocalPortalRepository {
     if (!blob) return null;
 
     const buffer = Buffer.from(await blob.arrayBuffer());
+    if (data.scan_status === 'clean' && (!data.content_sha256 ||
+      crypto.createHash('sha256').update(buffer).digest('hex') !== data.content_sha256)) {
+      throw new DatabaseUnavailableError('Attachment integrity verification failed; retrieval blocked.');
+    }
     return {
       record: {
         id: String(data.id),

@@ -1457,6 +1457,10 @@ export function createApp(deps: AppDependencies = {}): {
           return;
         }
 
+        if (scanStatus === 'clean' && (productionStrictMode || portalRepo.mode === 'supabase')) {
+          res.status(403).json({ success: false, error: 'Only a verified automated malware scan can release a file.' }); return;
+        }
+
         const updated = await portalRepo.updateAttachmentScanStatus?.(
           fileId,
           scanStatus,

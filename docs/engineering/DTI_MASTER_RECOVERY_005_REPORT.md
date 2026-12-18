@@ -12,7 +12,7 @@ Status: **SOURCE CHECKPOINT — HOLD PRODUCTION**. This extends the recovery 004
 | DTI-006 | Partial | Main reconciled locally; full test suite and isolated SQL workflow added to recovery CI. No main merge or deployment yet. |
 | DTI-007 | Partial | PostgreSQL shared auth rate-limit RPC; other API limits, expiry cleanup, proxy and distributed load validation remain. |
 | DTI-008 | Partial | Generic durable registration failures, uniform recovery responses and dummy password verification for unknown accounts. Email-change and timing/outbox side channels remain. |
-| DTI-009 | Open | Existing quarantine is not a malware scanner. Require isolated scanner and verified release policy. |
+| DTI-009 | Partial | Local ClamAV stdin scanning adapter, strict quarantine on incomplete scans, restricted manual clean verdict, and clean-file integrity check. Scanner deployment, signature freshness, rescan workflow and live acceptance remain open. |
 | DTI-010 | Open | UTC interval overlap, provider concurrency and reconciliation acceptance. |
 | DTI-011 | Open | Provider webhook/refund reconciliation, durable ledger and commerce methods. |
 | DTI-012 | Partial | HTTP integration and full regression suites pass; real authenticated browser acceptance not executed. |
@@ -29,4 +29,6 @@ SupabasePortalRepository still inherits several commerce and financial methods f
 Authenticated admin may POST JSON {"email":"client@example.invalid"} to /api/admin/portal/invitations with existing admin auth and CSRF requirements. Deliver returned token privately to that client; token is returned once, stored only as SHA-256, expires in 24 hours, and consumption is part of registration. No live invitations were issued during this work.
 
 ## Local evidence
-TypeScript and lint pass; full network-guarded Node tests 190/190. SQL acceptance must run in a disposable CI database. Real provider calls are not part of the offline suite.
+TypeScript and lint pass; full network-guarded Node tests 192/192. SQL acceptance must run in a disposable CI database. Real provider calls are not part of the offline suite.
+
+Scanner configuration: install a trusted and maintained ClamAV scanner on the backend, update its signatures, set PORTAL_CLAMSCAN_PATH to its absolute executable path, and test in staging. Missing or failed scanner retains quarantine. Existing quarantined files need a separately controlled rescan workflow.

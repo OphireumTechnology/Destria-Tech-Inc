@@ -1,3 +1,4 @@
+import { scanPortalUpload } from './malwareScanner';
 import { protectAsyncRoutes } from '../utils/asyncRoutes';
 import crypto from 'crypto';
 import express, { NextFunction, Request, Response, Router } from 'express';
@@ -928,7 +929,7 @@ export function createPortalRouter(options: {
       return;
     }
 
-    const enforceStrictQuarantine = isProd || process.env.ENFORCE_MALWARE_QUARANTINE === 'true';
+    const enforceStrictQuarantine = isProd || repo.mode === 'supabase' || process.env.ENFORCE_MALWARE_QUARANTINE === 'true';
     const scanStatus = found.record.scanStatus || 'quarantined_unscanned';
     if (scanStatus === 'flagged' || (enforceStrictQuarantine && scanStatus !== 'clean')) {
       res.status(403).json({
@@ -1793,6 +1794,7 @@ export function createPortalRouter(options: {
     }
 
     const contentSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+    const scanVerdict = await scanPortalUpload(buffer);
     const existingFiles = await repo.listAttachments(userId, projectId);
     const priorVersions = existingFiles.filter((f) => f.fileName.toLowerCase() === baseName.toLowerCase()).length;
     const storedFileName = `${userId}_${crypto.randomUUID()}.${ext}`;
@@ -1809,9 +1811,8 @@ export function createPortalRouter(options: {
         category,
         version: priorVersions + 1,
         uploadedByRole: 'client',
-        scanStatus: 'quarantined_unscanned',
-        quarantineReason:
-          'Automated antivirus/malware scanner is not integrated in this runtime; file signature verified and stored in private isolated vault.',
+        scanStatus: scanVerdict.status,
+        quarantineReason: scanVerdict.reason,
         contentSha256,
       },
       buffer
@@ -1835,7 +1836,7 @@ export function createPortalRouter(options: {
       res.status(404).json({ success: false, error: 'File not found or access denied.' });
       return;
     }
-    const enforceStrictQuarantine = isProd || process.env.ENFORCE_MALWARE_QUARANTINE === 'true';
+    const enforceStrictQuarantine = isProd || repo.mode === 'supabase' || process.env.ENFORCE_MALWARE_QUARANTINE === 'true';
     const scanStatus = found.record.scanStatus || 'quarantined_unscanned';
     if (scanStatus === 'flagged' || (enforceStrictQuarantine && scanStatus !== 'clean')) {
       res.status(403).json({
