@@ -1,7 +1,7 @@
 /** Real browser with synthetic in-memory API, not a live provider or deployment. */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
@@ -9,6 +9,7 @@ import { createApp } from '../../src/server/app';
 import { LocalPortalRepository } from '../../src/server/portal/localPortalRepository';
 import { createMemoryDb } from './fixture';
 import { WebSocket } from 'ws';
+import net from 'node:net';
 
 const tmp=await mkdtemp(path.join(os.tmpdir(),'dti-browser-fixture-'));
 const password='SyntheticFixtureOnly!2026';
@@ -28,18 +29,29 @@ const registered=await (await req('/api/portal/auth/register',{email:clientEmail
 assert.equal(registered.success,true);
 assert.equal((await req('/api/portal/auth/verify-email',{token:registered.devVerificationToken})).status,200);
 const executable=process.env.CHROME_BIN || 'chromium';
-const chrome=spawn(executable,['--headless','--no-sandbox','--disable-dev-shm-usage','--disable-background-networking',
+// Explicit ephemeral port, with diagnostics rather than depending on Chromium's profile marker.
+const reservation=net.createServer();reservation.listen(0,'127.0.0.1');
+await new Promise<void>(r=>reservation.once('listening',r));
+const debugAddress=reservation.address();if(!debugAddress || typeof debugAddress==='string')throw Error('Debug port allocation failed');
+const debugPort=debugAddress.port;await new Promise<void>(r=>reservation.close(()=>r()));
+let chromeDiagnostics='';
+const chrome=spawn(executable,['--headless','--no-sandbox','--disable-dev-shm-usage','--disable-background-networking','--disable-gpu','--no-first-run','--no-default-browser-check',
   '--proxy-server=http://127.0.0.1:9','--proxy-bypass-list=127.0.0.1;localhost',
-  '--remote-debugging-port=0','--remote-debugging-address=127.0.0.1','--user-data-dir='+tmp,'about:blank'],{stdio:'ignore'});
+  '--remote-debugging-port='+debugPort,'--remote-debugging-address=127.0.0.1','--user-data-dir='+tmp,'about:blank'],{stdio:['ignore','ignore','pipe']});
+chrome.stderr?.on('data',chunk=>{chromeDiagnostics=(chromeDiagnostics+String(chunk)).slice(-3000);});
+chrome.on('error',error=>{chromeDiagnostics+=String(error);});
 let ws:WebSocket|undefined;
 const sleep=(n:number)=>new Promise(r=>setTimeout(r,n));
 async function until<T>(fn:()=>Promise<T|undefined|false>,message:string):Promise<T> {
-  for(let i=0;i<150;i++){const result=await fn().catch(()=>undefined);if(result)return result;await sleep(100);}
+  for(let i=0;i<300;i++){const result=await fn().catch(()=>undefined);if(result)return result;await sleep(100);}
   throw Error(message);
 }
 try {
-  const port=await until(async()=>Number((await readFile(path.join(tmp,'DevToolsActivePort'),'utf8')).split('\n')[0])||undefined,'Browser failed to start');
-  const pages=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
+  const pages=await until(async()=>{
+    const response=await fetch('http://127.0.0.1:'+debugPort+'/json/list');
+    if(!response.ok)return undefined;
+    const list=await response.json();return Array.isArray(list)&&list.some(p=>p.type==='page')?list:undefined;
+  },'Browser failed to start').catch(error=>{throw Error(String(error)+'\nChromium diagnostics: '+chromeDiagnostics);});
   ws=new WebSocket(pages.find((p:any)=>p.type==='page').webSocketDebuggerUrl);
   await new Promise<void>((r,j)=>{ws!.once('open',r);ws!.once('error',j);});
   let id=0;const pending=new Map<number,{resolve:(value:any)=>void,reject:(error:Error)=>void}>();
@@ -58,7 +70,7 @@ try {
   await login('/portal/login',clientEmail,'/portal/dashboard');
   const denied=await evaluate("fetch('/api/admin/system-health').then(r=>r.status)");
   assert.ok([401,403].includes(denied),'Client must not access admin API');
-  await cdp('Network.clearBrowserCookies');await cdp('Page.navigate',{url:origin+'/admin/login'});
+  await cdp('Network.clearBrowserCookies');
   await login('/admin/login','admin@fixture.invalid','/admin/dashboard');
   const adminStatus=await evaluate("fetch('/api/admin/system-health',{credentials:'include'}).then(r=>r.status)");
   assert.equal(adminStatus,200,'Admin authenticated API required');

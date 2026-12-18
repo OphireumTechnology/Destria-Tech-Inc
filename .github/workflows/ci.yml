@@ -146,9 +146,10 @@ jobs:
           psql -v ON_ERROR_STOP=1 -f tests/postgres/operational-acceptance.sql
           # Restore only to a fresh disposable CI database; never use a remote URL.
           psql -v ON_ERROR_STOP=1 -c "CREATE TABLE public.dti_ci_restore_probe (marker text PRIMARY KEY); INSERT INTO public.dti_ci_restore_probe VALUES ('synthetic-recovery-fixture');"
-          pg_dump -Fc -f /tmp/dti-ci-backup.dump
+          # Use the client tools from the same PostgreSQL 16 service image.
+          docker exec "${{ job.services.postgres.id }}" pg_dump -U postgres -d dti_acceptance -Fc > /tmp/dti-ci-backup.dump
           createdb dti_restore_acceptance
-          pg_restore --exit-on-error --dbname=dti_restore_acceptance /tmp/dti-ci-backup.dump
+          docker exec -i "${{ job.services.postgres.id }}" pg_restore -U postgres --exit-on-error --dbname=dti_restore_acceptance < /tmp/dti-ci-backup.dump
           test "$(psql -d dti_restore_acceptance -Atc 'SELECT marker FROM public.dti_ci_restore_probe')" = synthetic-recovery-fixture
           psql -d dti_restore_acceptance -v ON_ERROR_STOP=1 -f tests/postgres/registration-acceptance.sql
           psql -d dti_restore_acceptance -v ON_ERROR_STOP=1 -f tests/postgres/operational-acceptance.sql
