@@ -1207,6 +1207,23 @@ export function createApp(deps: AppDependencies = {}): {
     }
   );
 
+  // Explicit admin-issued invitation; raw token is returned once and never logged.
+  app.post('/api/admin/portal/invitations', authService.requireAdmin,
+    async (req: AuthenticatedAdminRequest, res: Response, next: NextFunction) => {
+      try {
+        const email = sanitizePlainText(req.body?.email, 254).toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          res.status(400).json({ success: false, error: 'Valid email required.' }); return;
+        }
+        if (!portalRepo.issueRegistrationInvitation) {
+          res.status(503).json({ success: false, error: 'Durable invitation storage unavailable.' }); return;
+        }
+        const invitation = await portalRepo.issueRegistrationInvitation(email, req.adminUser?.email || 'admin');
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(201).json({ success: true, ...invitation });
+      } catch (error) { next(error); }
+    });
+
   // Admin Server-to-Server Payment Status Verification (ERR-008)
   app.post(
     '/api/admin/portal/payments/:paymentId/verify',
@@ -2315,7 +2332,12 @@ export function createApp(deps: AppDependencies = {}): {
 
     const chatStartedAt = Date.now();
     const { userMessage, language, stateContext, sessionId: incomingChatSessionId } = sanitized;
-    const chatSessionId = incomingChatSessionId || `dti-chat-${crypto.randomUUID().slice(0, 12)}`;
+    const chatToken = req.headers['x-frontdesk-session-token'];
+    if (productionStrictMode && incomingChatSessionId && !frontDeskTokenSigner.verify(incomingChatSessionId,
+      typeof chatToken === 'string' ? chatToken : undefined)) {
+      res.status(403).json({ error: 'Valid session ownership proof required.' }); return;
+    }
+    const chatSessionId = incomingChatSessionId || `dti-chat-${crypto.randomUUID()}`;
     const history = sanitizeConversationHistory(sanitized.history);
     const isFilipino = language === 'fil-PH' || /filipino|tagalog|po\b|opo\b|magkano|gusto/i.test(userMessage);
 
@@ -2856,7 +2878,9 @@ SECURITY BOUNDARIES:
       businessProblem: sanitizePlainText(rawContext.businessProblem, 500) || undefined,
       currentStage: sanitizePlainText(rawContext.currentStage, 60) || 'welcome',
     });
-    const canonicalSessionId = requestedSessionId || session.sessionId;
+    const suppliedToken = req.headers['x-frontdesk-session-token'];
+    const canonicalSessionId = requestedSessionId && frontDeskTokenSigner.verify(requestedSessionId,
+      typeof suppliedToken === 'string' ? suppliedToken : undefined) ? requestedSessionId : session.sessionId;
     frontDeskOperationsStore.getOrCreateSessionMeta(canonicalSessionId, 'ai_frontdesk_voice', language);
     const sessionToken = frontDeskTokenSigner.issue(canonicalSessionId);
 
@@ -2943,6 +2967,11 @@ SECURITY BOUNDARIES:
       return;
     }
 
+    const voiceToken = req.headers['x-frontdesk-session-token'];
+    if (productionStrictMode && sanitized.sessionId && !frontDeskTokenSigner.verify(sanitized.sessionId,
+      typeof voiceToken === 'string' ? voiceToken : undefined)) {
+      res.status(403).json({ error: 'Valid session ownership proof required.' }); return;
+    }
     const turnResult = await processVoiceConversationTurn({
       ai,
       sessionStore: voiceSessionStore,
@@ -3213,6 +3242,19 @@ SECURITY BOUNDARIES:
     } catch (err) {
       next(err);
     }
+  });
+
+  app.use('/api/frontdesk/session/:sessionId', (req: Request, res: Response, next: NextFunction) => {
+    if (productionStrictMode && !frontDeskStore.getPersistenceStatus().durable) {
+      res.status(503).json({ success: false, code: 'DATABASE_UNAVAILABLE', error: 'Durable Front Desk persistence unavailable.' }); return;
+    }
+    const token = req.headers['x-frontdesk-session-token'];
+    if (productionStrictMode && !frontDeskTokenSigner.verify(req.params.sessionId,
+      typeof token === 'string' ? token : undefined)) {
+      res.status(403).json({ success: false, error: 'Valid session ownership proof required.' });
+      return;
+    }
+    next();
   });
 
   app.get('/api/frontdesk/session/:sessionId', async (req: Request, res: Response, next: NextFunction) => {

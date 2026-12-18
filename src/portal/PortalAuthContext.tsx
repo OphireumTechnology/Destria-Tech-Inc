@@ -22,6 +22,7 @@ interface PortalAuthContextValue {
     password: string;
     firstName: string;
     lastName: string;
+    invitationToken?: string;
     companyName?: string;
     phone?: string;
   }) => Promise<{ devVerificationToken?: string }>;
@@ -96,7 +97,8 @@ export const PortalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       password: string;
       firstName: string;
       lastName: string;
-      companyName?: string;
+      invitationToken?: string;
+    companyName?: string;
       phone?: string;
     }) => {
       const res = await portalRequest<{

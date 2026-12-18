@@ -233,6 +233,7 @@ const synthesizeBriefFromState = (state: ConsultationState, recommendedIds: stri
   };
 };
 
+let activeChatSessionToken = '';
 let activeChatSessionId = `dti-chat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
 export const aiConsultantService = {
@@ -240,7 +241,10 @@ export const aiConsultantService = {
     return activeChatSessionId;
   },
 
+  getSessionToken(): string { return activeChatSessionToken; },
+
   resetSession(): string {
+    activeChatSessionToken = '';
     activeChatSessionId = `dti-chat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     return activeChatSessionId;
   },
@@ -356,9 +360,19 @@ export const aiConsultantService = {
     }
 
     try {
+      if (!activeChatSessionToken) {
+        const init = await fetch(apiUrl('/api/frontdesk/sessions'), {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ channel: 'widget_chat', language }),
+        });
+        const session = await init.json();
+        if (!init.ok || !session.sessionId || !session.sessionToken) throw new Error('Secure chat initialization failed');
+        activeChatSessionId = session.sessionId;
+        activeChatSessionToken = session.sessionToken;
+      }
       const response = await fetch(apiUrl('/api/consultant/chat'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-FrontDesk-Session-Token': activeChatSessionToken },
         body: JSON.stringify({
           sessionId: activeChatSessionId,
           userMessage: trimmed.slice(0, 1500),

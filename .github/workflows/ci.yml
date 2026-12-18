@@ -92,6 +92,9 @@ jobs:
       - name: Run security regression test suite
         run: npm run test:security
 
+      - name: Run full regression suite (including unified session ownership)
+        run: npm test
+
       - name: Verify production server bundle compilation
         run: npm run build:server
 
@@ -108,3 +111,35 @@ jobs:
         run: |
           python -m compileall -q services/ai-inference/app
           python -m unittest discover -s services/ai-inference/tests -p 'test_*.py' -v
+
+  portal-postgres-acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: local-ci-fixture-only
+          POSTGRES_DB: dti_acceptance
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d dti_acceptance"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Apply source migrations on disposable database and test atomic registration
+        env:
+          PGHOST: 127.0.0.1
+          PGUSER: postgres
+          PGPASSWORD: local-ci-fixture-only
+          PGDATABASE: dti_acceptance
+        run: |
+          set -euo pipefail
+          psql -v ON_ERROR_STOP=1 -f tests/postgres/bootstrap.sql
+          psql -v ON_ERROR_STOP=1 -f supabase/schema.sql
+          for migration in supabase/migrations/*.sql; do
+            psql -v ON_ERROR_STOP=1 -f "$migration"
+          done
+          psql -v ON_ERROR_STOP=1 -f tests/postgres/registration-acceptance.sql

@@ -1507,7 +1507,7 @@ export class AIVoiceService {
       try {
         const response = await this.getFetch()(apiUrl('/api/voice/process'), {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...(this.sessionToken ? { 'X-FrontDesk-Session-Token': this.sessionToken } : {}) },
           signal: controller.signal,
           body: JSON.stringify({
             sessionId: this.sessionId,

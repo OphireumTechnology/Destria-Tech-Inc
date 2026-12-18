@@ -334,9 +334,17 @@ export function createPortalRouter(options: {
   }
   const signingSecret = configuredSigningSecret || crypto.randomBytes(32).toString('hex');
 
-  const isDevHelperEnabled = !isProd;
+  const isDevHelperEnabled = !isProd && repo.mode === 'local_dev';
+  const invitationRequired = isProd || repo.mode === 'supabase';
   const authLimiter = new BoundedRateLimiter(15 * 60 * 1000, 30);
   const writeLimiter = new BoundedRateLimiter(15 * 60 * 1000, 120);
+  async function allowAuth(key: string) {
+    if (repo.consumeRateLimit) return repo.consumeRateLimit('auth:' + key, 900, 30);
+    if (isProd || repo.mode === 'supabase') return false;
+    return authLimiter.allow(key);
+  }
+  const dummyPasswordHash = hashPassword(crypto.randomBytes(32).toString('hex'));
+
 
   function signDownloadUrlToken(fileId: string, userId: string, expUnix: number): string {
     return crypto
@@ -527,7 +535,7 @@ export function createPortalRouter(options: {
 
   router.post('/auth/register', async (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
-    if (!authLimiter.allow(`reg:${ip}`)) {
+    if (!await allowAuth(`reg:${ip}`)) {
       res.status(429).json({ success: false, error: 'Too many registration attempts. Please try again shortly.' });
       return;
     }
@@ -552,15 +560,20 @@ export function createPortalRouter(options: {
       return;
     }
 
-    const existing = await repo.findUserByEmail(email);
-    if (existing) {
-      res.status(409).json({ success: false, error: 'An account with this email address already exists.' });
+    const invitationToken = sanitizeText(req.body?.invitationToken, 128);
+    const refuseRegistration = () => res.status(403).json({ success: false, error: 'Registration is unavailable. Please request a valid invitation or contact support.' });
+    if (invitationRequired && (!/^[a-f0-9]{64}$/.test(invitationToken) || !repo.issueRegistrationInvitation)) {
+      refuseRegistration();
+      return;
+    }
+    if (!invitationRequired && await repo.findUserByEmail(email)) {
+      res.status(409).json({ success: false, error: 'Registration is unavailable. Please contact support.' });
       return;
     }
 
     const verificationToken = crypto.randomBytes(24).toString('hex');
     const verificationExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-    const { user, profile } = await repo.createUser({
+    const account = await repo.createUser({
       email,
       passwordHash: hashPassword(password),
       firstName,
@@ -569,7 +582,13 @@ export function createPortalRouter(options: {
       phone,
       verificationTokenHash: sha256Hex(verificationToken),
       verificationTokenExpiresAt: verificationExpiresAt,
+      invitationTokenHash: invitationToken ? sha256Hex(invitationToken) : undefined,
+    }).catch((error: unknown) => {
+      if ((error as {code?: string})?.code === 'PORTAL_REGISTRATION_UNAVAILABLE') return null;
+      throw error;
     });
+    if (!account) { refuseRegistration(); return; }
+    const { user, profile } = account;
 
     const rawSessionToken = crypto.randomBytes(32).toString('hex');
     await repo.createSession({
@@ -618,20 +637,21 @@ export function createPortalRouter(options: {
 
   router.post('/auth/login', async (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
-    if (!authLimiter.allow(`login:${ip}`)) {
+    if (!await allowAuth(`login:${ip}`)) {
       res.status(429).json({ success: false, error: 'Too many login attempts. Please wait before trying again.' });
       return;
     }
 
     const email = sanitizeText(req.body?.email, 254).toLowerCase();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    if (!isValidEmail(email) || !password) {
+    if (!isValidEmail(email) || !password || password.length > 128) {
       res.status(400).json({ success: false, error: 'Email and password are required.' });
       return;
     }
 
     const user = await repo.findUserByEmail(email);
-    if (!user || !verifyPassword(password, user.passwordHash)) {
+    const passwordValid = verifyPassword(password, user?.passwordHash || dummyPasswordHash);
+    if (!user || !passwordValid) {
       res.status(401).json({ success: false, error: 'Invalid email address or password.' });
       return;
     }
@@ -714,7 +734,7 @@ export function createPortalRouter(options: {
 
   router.post('/auth/forgot-password', async (req: Request, res: Response) => {
     const ip = req.ip || 'unknown';
-    if (!authLimiter.allow(`forgot:${ip}`)) {
+    if (!await allowAuth(`forgot:${ip}`)) {
       res.status(429).json({ success: false, error: 'Too many recovery requests. Please try again later.' });
       return;
     }
@@ -756,7 +776,7 @@ export function createPortalRouter(options: {
     // Uniform anti-enumeration response regardless of whether account exists
     res.status(200).json({
       success: true,
-      deliveryState: isProd ? 'request_accepted' : deliveryStatus,
+      deliveryState: isDevHelperEnabled ? deliveryStatus : 'request_accepted',
       message: 'If an account matches that email, password recovery instructions have been issued.',
       ...(isDevHelperEnabled && devResetToken ? { devResetToken } : {}),
     });

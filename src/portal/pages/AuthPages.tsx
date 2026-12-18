@@ -101,6 +101,7 @@ const AuthShell: React.FC<{
 export const PortalRegisterPage: React.FC = () => {
   const { register } = usePortalAuth();
   const { navigate } = usePortalRouter();
+  const [invitationToken, setInvitationToken] = useState('');
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
   const [companyName, setCompanyName] = useState('');
@@ -120,7 +121,7 @@ export const PortalRegisterPage: React.FC = () => {
     }
     setBusy(true);
     try {
-      await register({ firstName, lastName, companyName, phone, email, password });
+      await register({ firstName, lastName, companyName, phone, email, password, invitationToken });
       navigate(ROUTES.PORTAL.VERIFY_EMAIL, { replace: true });
     } catch (err: any) {
       setError(err?.message || 'Registration failed.');
@@ -132,7 +133,7 @@ export const PortalRegisterPage: React.FC = () => {
   return (
     <AuthShell
       title="Create your client account"
-      subtitle="Register to browse services, manage projects, and track deliverables."
+      subtitle="Use your invitation to create your secure client account."
     >
       <form onSubmit={handleSubmit} className="space-y-4">
         {error && (
@@ -140,6 +141,11 @@ export const PortalRegisterPage: React.FC = () => {
             {error}
           </div>
         )}
+        <div>
+          <label htmlFor="portal-invitation" className="block text-xs font-semibold mb-1.5">Invitation code</label>
+          <input id="portal-invitation" required autoComplete="off" value={invitationToken}
+            onChange={(e) => setInvitationToken(e.target.value)} className="w-full px-3 py-2.5 text-sm border rounded-lg" />
+        </div>
         <div className="grid grid-cols-2 gap-3">
           <div>
             <label className="block text-xs font-semibold text-[#334155] mb-1.5">First Name</label>

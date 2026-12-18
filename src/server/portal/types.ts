@@ -619,6 +619,8 @@ export interface ApprovedProposalRecord {
 export interface PortalRepository {
   readonly mode: 'supabase' | 'local_dev' | 'unconfigured';
   // Auth & Users
+  consumeRateLimit?(key: string, windowSeconds: number, maxHits: number): Promise<boolean>;
+  issueRegistrationInvitation?(email: string, issuedBy: string): Promise<{ token: string; expiresAt: string }>;
   findUserByEmail(email: string): Promise<PortalUserRecord | null>;
   findUserById(userId: string): Promise<PortalUserRecord | null>;
   createUser(input: {
@@ -630,6 +632,7 @@ export interface PortalRepository {
     phone?: string;
     verificationTokenHash: string;
     verificationTokenExpiresAt?: string;
+    invitationTokenHash?: string;
   }): Promise<{ user: PortalUserRecord; profile: PortalProfileRecord }>;
   verifyEmailByTokenHash(tokenHash: string): Promise<PortalUserRecord | null>;
   setVerificationToken(userId: string, tokenHash: string, expiresAt?: string): Promise<void>;
